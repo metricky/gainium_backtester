@@ -8,7 +8,9 @@ import {
   HedgeBotSettings,
   HedgeBacktestingInput,
   HedgeBacktestingResult,
+  HedgeClose,
   DCABacktestingResult,
+  DCABacktestingInput,
   timeIntervalMap,
   StrategyEnum,
 } from '../types'
@@ -22,10 +24,22 @@ type UniqueIntervalResponse = {
   to: number
 }
 
+/**
+ * 1.12.0 — single position per pair is not offered on hedge bots (main-app
+ * spec 139 §2.4); a leg runs as if it were off, as in the bot engine.
+ */
+const withoutSinglePosition = (
+  input: DCABacktestingInput,
+): DCABacktestingInput =>
+  input.settings?.singlePosition
+    ? { ...input, settings: { ...input.settings, singlePosition: false } }
+    : input
+
 class HedgeBacktesting extends Backtesting {
   private longBacktester: DCABacktesting
   private shortBacktester: DCABacktesting
   private sharedSettings?: HedgeBotSettings
+  private hedgeCloses: HedgeClose[] = []
 
   constructor({
     longSettings,
@@ -44,11 +58,15 @@ class HedgeBacktesting extends Backtesting {
 
     this.sharedSettings = sharedSettings
     this.setLongContext()
-    this.longBacktester = new DCABacktesting(longSettings)
+    this.longBacktester = new DCABacktesting(
+      withoutSinglePosition(longSettings),
+    )
 
     // Create short strategy backtest instance
     this.setShortContext()
-    this.shortBacktester = new DCABacktesting(shortSettings)
+    this.shortBacktester = new DCABacktesting(
+      withoutSinglePosition(shortSettings),
+    )
   }
 
   override set stop(value: boolean) {
@@ -210,6 +228,7 @@ class HedgeBacktesting extends Backtesting {
     if (this._stop) {
       return
     }
+    this.hedgeCloses = []
     //const startLoading = new Date().getTime()
     const config = this.getIntervalConfig()
 
@@ -464,27 +483,52 @@ class HedgeBacktesting extends Backtesting {
           }
           lastTime = bar.time
         }
+        // The hedge TP/SL is judged per pair: a pair's long and short deals
+        // are one hedge, and only that pair's deals close when it triggers
+        // (a pair with one leg open is judged on that leg alone).
         this.setLongContext()
-        const longProfit = this.longBacktester.getCurrentUnrealizedPnL()
+        const longByPair = this.longBacktester.getCurrentUnrealizedPnLByPair()
         this.setShortContext()
-        const shortProfit = this.shortBacktester.getCurrentUnrealizedPnL()
-        const usage = longProfit.usage + shortProfit.usage
-        if (usage > 0) {
+        const shortByPair = this.shortBacktester.getCurrentUnrealizedPnLByPair()
+        const pairs = new Set([...longByPair.keys(), ...shortByPair.keys()])
+        for (const pair of pairs) {
+          const longProfit = longByPair.get(pair)
+          const shortProfit = shortByPair.get(pair)
+          const usage = (longProfit?.usage ?? 0) + (shortProfit?.usage ?? 0)
+          if (usage <= 0) {
+            continue
+          }
           const profit =
-            longProfit.unrealizedProfit + shortProfit.unrealizedProfit
+            (longProfit?.unrealizedProfit ?? 0) +
+            (shortProfit?.unrealizedProfit ?? 0)
           const relativeUnPnl = (profit / usage) * 100
-          if (
-            (this.sharedSettings.useSl &&
-              this.sharedSettings.slPerc &&
-              relativeUnPnl <= +this.sharedSettings.slPerc) ||
-            (this.sharedSettings.useTp &&
-              this.sharedSettings.tpPerc &&
-              relativeUnPnl >= +this.sharedSettings.tpPerc)
-          ) {
-            this.setLongContext()
-            this.longBacktester.closeAllDeals(lastTime)
-            this.setShortContext()
-            this.shortBacktester.closeAllDeals(lastTime)
+          const hitSl = !!(
+            this.sharedSettings.useSl &&
+            this.sharedSettings.slPerc &&
+            relativeUnPnl <= +this.sharedSettings.slPerc
+          )
+          const hitTp = !!(
+            this.sharedSettings.useTp &&
+            this.sharedSettings.tpPerc &&
+            relativeUnPnl >= +this.sharedSettings.tpPerc
+          )
+          if (hitSl || hitTp) {
+            const longDealIds = longProfit
+              ? this.closePairOn('long', pair, lastTime)
+              : []
+            const shortDealIds = shortProfit
+              ? this.closePairOn('short', pair, lastTime)
+              : []
+            if (longDealIds.length || shortDealIds.length) {
+              this.hedgeCloses.push({
+                pair,
+                time: lastTime,
+                reason: hitSl ? 'sl' : 'tp',
+                perc: this.math.round(relativeUnPnl),
+                longDealIds,
+                shortDealIds,
+              })
+            }
           }
         }
         b++
@@ -533,6 +577,25 @@ class HedgeBacktesting extends Backtesting {
     }
   }
 
+  /** Closes a pair's open deals on one leg; returns the ids that closed. */
+  private closePairOn(
+    leg: 'long' | 'short',
+    pair: string,
+    lastTime: number,
+  ): string[] {
+    const backtester =
+      leg === 'long' ? this.longBacktester : this.shortBacktester
+    if (leg === 'long') {
+      this.setLongContext()
+    } else {
+      this.setShortContext()
+    }
+    const before = backtester.getOpenDealIdsForPair(pair)
+    backtester.closeAllDealsForPair(pair, lastTime)
+    const after = new Set(backtester.getOpenDealIdsForPair(pair))
+    return before.filter((id) => !after.has(id))
+  }
+
   private createHedgeResult(
     longResult: DCABacktestingResult,
     shortResult: DCABacktestingResult,
@@ -573,6 +636,7 @@ class HedgeBacktesting extends Backtesting {
     const result: HedgeBacktestingResult = {
       longResult,
       shortResult,
+      hedgeCloses: this.hedgeCloses,
       hedgeResult: {
         financial: {
           netProfitTotal:

@@ -1,3 +1,4 @@
+import { groupStandsAlone } from './ti/groupLogic'
 import { v4 } from 'uuid'
 import { StrategyContextManager } from './context'
 import { checkNumber } from '../../helper/utils'
@@ -25,6 +26,7 @@ import {
   OrderSizeTypeEnum,
   ComboTpBase,
   CooldownOptionsEnum,
+  CooldownStopTriggerEnum,
   CloseDCATypeEnum,
   DynamicPriceFilterPriceTypeEnum,
   DynamicPriceFilterDirectionEnum,
@@ -46,6 +48,13 @@ import { friendlyTime } from '../../helper/timeFunctions'
 import { MathHelper } from '../../helper/math'
 import findUSDRate from '../../helper/price'
 import type { Indicator } from './ti/index'
+import {
+  entryTakenThisBar,
+  maxPositionEntriesOf,
+  positionEntriesOf,
+  positionIsFull,
+  singlePositionActive,
+} from './singlePosition'
 
 import type {
   DCABotSettings,
@@ -195,10 +204,16 @@ export type DataType = {
 
 export interface StrategyInterface {
   closeAllDealForAllSymbols(lastTime?: number): void
+  closeAllDealsForPair(pair: string, lastTime?: number): void
+  getOpenDealIdsForPair(pair: string): string[]
   getUnrealizedProfit(): {
     unrealizedProfit: number
     usage: number
   }
+  getUnrealizedProfitByPair(): Map<
+    string,
+    { unrealizedProfit: number; usage: number }
+  >
   getOtherIntervals(): { interval: ExchangeIntervals; countBack: number }[]
   loadData(data: DataType[], start?: number): void
   test(
@@ -313,6 +328,8 @@ export abstract class Strategy implements StrategyInterface {
   }
 
   private readonly botFunctions: Map<string, DCABotFunctions> = new Map()
+  /** Close orders `getSLOrder` produced for a stop loss (see `closeDeal`). */
+  private readonly stopLossCloses: WeakSet<FullGrid> = new WeakSet()
 
   static get workingShift(): { start: number; end?: number }[] {
     return StrategyContextManager.getActiveContext().workingShift
@@ -562,6 +579,18 @@ export abstract class Strategy implements StrategyInterface {
   }
   static set lastClosedDeal(value: number) {
     StrategyContextManager.getActiveContext().lastClosedDeal = value
+  }
+
+  static get lastClosedDealByTrigger(): Map<CooldownStopTriggerEnum, number> {
+    return StrategyContextManager.getActiveContext().lastClosedDealByTrigger
+  }
+
+  static get lastClosedDealByTriggerPerSymbol(): Map<
+    CooldownStopTriggerEnum,
+    Map<string, number>
+  > {
+    return StrategyContextManager.getActiveContext()
+      .lastClosedDealByTriggerPerSymbol
   }
 
   static get lastOpenedDealPerSymbol(): Map<string, number> {
@@ -982,16 +1011,25 @@ export abstract class Strategy implements StrategyInterface {
    * 1.9.0 — the host asks the engine to attempt an entry on `symbol` now, at
    * its last price: every engine gate (max deals, cooldowns, range …) and
    * the entry hook run as for the bot's own start condition. True = a deal
-   * opened.
+   * opened (1.12.0: or, on a single-position bot, an entry was added to the
+   * pair's open position).
    */
   public hostRequestEntry(symbol: string, time: number): boolean {
     const price = Strategy.lastPrice.get(symbol)
     if (!price || !this.symbols.get(symbol)) {
       return false
     }
+    const entries = () =>
+      Strategy.getDeals('open', symbol).reduce(
+        (acc, d) => acc + (d.positionEntries ?? 0),
+        0,
+      )
     const before = Strategy.getDeals('open').length
+    const entriesBefore = entries()
     this.openDeal(price, time, price, price, symbol)
-    return Strategy.getDeals('open').length > before
+    return (
+      Strategy.getDeals('open').length > before || entries() > entriesBefore
+    )
   }
 
   /** Closes one open deal at `price` (a market close by the host). */
@@ -1301,16 +1339,20 @@ export abstract class Strategy implements StrategyInterface {
       return true
     }
     const latestPrice = price
+    // 1.12.0 (spec 139 §3.2.4): a position measures from its LAST ENTRY's
+    // fill, never from its average, whatever the price type setting says
+    const singlePosition = this.singlePosition
     const referencePrice =
+      !singlePosition &&
       settings.dynamicPriceFilterPriceType ===
-      DynamicPriceFilterPriceTypeEnum.avg
+        DynamicPriceFilterPriceTypeEnum.avg
         ? lastData.avg
         : lastData.entry
     const calculatedOverValue =
       referencePrice + (referencePrice * overValue) / 100
     const calculatedUnderValue =
       referencePrice - (referencePrice * underValue) / 100
-    if (settings.useNoOverlapDeals) {
+    if (settings.useNoOverlapDeals && !singlePosition) {
       const openDeals = Strategy.getDeals('open', symbol)
       if (openDeals.length > 0) {
         const ranges = openDeals.map((d) => ({
@@ -1572,6 +1614,11 @@ export abstract class Strategy implements StrategyInterface {
   }
 
   private checkMaxDealsPerPair(symbol: string) {
+    if (this.singlePosition) {
+      // 1.12.0 (spec 139 §2.3.2): one deal per pair by definition — a pair
+      // that holds a position routes to an entry before this is asked
+      return true
+    }
     if (this.useMaxDealsPerSymbolOverAndUnder) {
       const deals = Strategy.getDeals('open', symbol)
       if (!deals.length) {
@@ -1939,6 +1986,21 @@ export abstract class Strategy implements StrategyInterface {
     )
   }
 
+  /** 1.12.0 — single position per pair is in force (DCA only, not combo). */
+  get singlePosition(): boolean {
+    return singlePositionActive(this.settings, Strategy.combo)
+  }
+
+  /**
+   * 1.12.0 — how many entries the modelled budget provisions per position: the
+   * entry limit, or 1 (the base order) when there is none.
+   */
+  get positionBudgetEntries(): number {
+    return this.singlePosition
+      ? Math.max(1, maxPositionEntriesOf(this.settings.maxPositionEntries))
+      : 1
+  }
+
   get tpAr() {
     return (
       this.settings.dealCloseCondition === CloseConditionEnum.dynamicAr &&
@@ -2041,11 +2103,24 @@ export abstract class Strategy implements StrategyInterface {
         this.settings.cooldownAfterDealStopOption && this.settings.useMulti
           ? this.settings.cooldownAfterDealStopOption
           : CooldownOptionsEnum.bot
+      const trigger = this.settings.cooldownAfterDealStopTrigger
+      const conditional =
+        trigger === CooldownStopTriggerEnum.sl ||
+        trigger === CooldownStopTriggerEnum.loss
+      // A conditional trigger measures from the last close that matched it,
+      // so a winning close inside the cooldown does not lift it early.
+      const lastTime =
+        cooldownAfterDealStartOption === CooldownOptionsEnum.bot
+          ? conditional
+            ? (Strategy.lastClosedDealByTrigger.get(trigger) ?? 0)
+            : Strategy.lastClosedDeal
+          : conditional
+            ? (Strategy.lastClosedDealByTriggerPerSymbol
+                .get(trigger)
+                ?.get(symbol) ?? 0)
+            : (Strategy.lastClosedDealPerSymbol.get(symbol) ?? 0)
       return (
-        time -
-          (cooldownAfterDealStartOption === CooldownOptionsEnum.bot
-            ? Strategy.lastClosedDeal
-            : (Strategy.lastClosedDealPerSymbol.get(symbol) ?? 0)) >=
+        time - lastTime >=
         this.convertCooldown(
           this.settings.cooldownAfterDealStopInterval,
           this.settings.cooldownAfterDealStopUnits,
@@ -2093,7 +2168,8 @@ export abstract class Strategy implements StrategyInterface {
               (1 + this.userFee * (position === PositionSide.LONG ? 1 : -1)) */
           : pos === PositionSide.LONG
             ? this.userFee
-            : 1 / this.userFee)
+            : // a 1x short's margin is its whole notional: it is gone when the price doubles
+              2)
 
       if (sameDirection || position.qty === 0) {
         const entryPrice =
@@ -2642,6 +2718,24 @@ export abstract class Strategy implements StrategyInterface {
     if (!this.checkCloseAfterX()) {
       return cbIfNotOpened && cbIfNotOpened()
     }
+    if (!onlyReturn && this.singlePosition) {
+      // 1.12.0 (spec 139 §3.1): a pair that holds a position takes an entry,
+      // never a second deal — whatever start path asked
+      const position = Strategy.getDeals('open', s).sort(
+        (a, b) => a.startTime - b.startTime,
+      )[0]
+      if (position) {
+        return this.addPositionEntry(
+          position,
+          price,
+          startTime,
+          high,
+          low,
+          s,
+          cbIfNotOpened,
+        )
+      }
+    }
     if (!this.checkCooldownStart(startTime, s)) {
       return cbIfNotOpened && cbIfNotOpened()
     }
@@ -2890,6 +2984,7 @@ export abstract class Strategy implements StrategyInterface {
       dynamicAr,
       sizes: sizes ?? undefined,
       ...(sizeMultiplier !== 1 ? { sizeMultiplier, sizeScope } : {}),
+      ...(this.singlePosition ? { positionEntries: 1 } : {}),
     }
 
     if (
@@ -3097,10 +3192,16 @@ export abstract class Strategy implements StrategyInterface {
         !isNaN(+maxDealsPerPair) &&
         +maxDealsPerPair >= 0 &&
         !Strategy.multi &&
-        useMulti
+        useMulti &&
+        !this.singlePosition
       ) {
         balance *= +maxDealsPerPair
         balanceForProfit *= +maxDealsPerPair
+      }
+      if (this.positionBudgetEntries > 1) {
+        // 1.12.0 (spec 139 §2.2): a position is funded for its entry limit
+        balance *= this.positionBudgetEntries
+        balanceForProfit *= this.positionBudgetEntries
       }
 
       Strategy.balance.set(key, balance)
@@ -3117,6 +3218,175 @@ export abstract class Strategy implements StrategyInterface {
         Strategy.startRate = deal.startPrice
       }
     }
+  }
+
+  /**
+   * 1.12.0 — spec 139 §3.2–§3.4: a start signal on a pair whose position is
+   * open adds one ENTRY to it. The entry passes the engine's gates in the
+   * engine's order (one per bar, entry limit, price filters, cooldowns, the
+   * host's approval), is sized like the base order and fills like one — a
+   * market fill at the price this start path fills base orders at, with the
+   * same slippage and fee. The fill then grows the position exactly as a
+   * safety-order fill grows a deal: balances, usage, average, the take-profit
+   * rebuilt for the whole position (multi-TP re-split), the stop line moved,
+   * and a trailing take-profit's best price reset.
+   */
+  private addPositionEntry(
+    position: Deal,
+    price: number,
+    time: number,
+    high: number,
+    low: number,
+    s: string,
+    cbIfNotOpened?: () => void,
+  ) {
+    const refuse = () => cbIfNotOpened && cbIfNotOpened()
+    // §3.5 in bar time: one entry per bar per pair, none on the opening bar
+    if (entryTakenThisBar(position, time)) {
+      return refuse()
+    }
+    // §3.2.1: `maxNumberOfOpenDeals` is not consulted — the pair holds its
+    // slot. §3.2.2: the entry limit instead
+    if (positionIsFull(position, this.settings.maxPositionEntries)) {
+      return refuse()
+    }
+    // §3.2.3 / §3.2.4: static filter unchanged; the dynamic one measures from
+    // the last entry's fill (see `checkInDynamicRange`)
+    if (!this.checkInRange(s, price, time)) {
+      return refuse()
+    }
+    // §3.2.5: cooldown after deal start counts from the last entry (an entry
+    // writes `lastOpenedDeal*`); cooldown after deal stop is unchanged
+    if (!this.checkCooldownStart(time, s) || !this.checkCooldownStop(time, s)) {
+      return refuse()
+    }
+    const symbol = this.symbols.get(s)
+    const botFunctions = this.botFunctions.get(s)
+    if (!symbol || !botFunctions) {
+      return refuse()
+    }
+    // §3.2.7: the host sees an entry, not a new deal. A size multiplier in the
+    // answer is not applied to entries (§11.4)
+    const approveNewDeal = Strategy.hooks?.approveNewDeal
+    if (
+      approveNewDeal &&
+      this.askHostEntry(() =>
+        approveNewDeal({
+          symbol: s,
+          price,
+          time,
+          positionEntry: true,
+          dealId: position.id,
+        }),
+      ) === null
+    ) {
+      return refuse()
+    }
+    // §3.3: sized and filled like the bot's base order (no compound /
+    // risk-reduction sizes, §11.4)
+    let orderPrice = this.slippage
+      ? price * (1 + ((this.long ? 1 : -1) * this.slippage) / 100)
+      : price
+    orderPrice = this.math.round(
+      orderPrice > high ? high : orderPrice < low ? low : orderPrice,
+      symbol.priceAssetPrecision,
+    )
+    const entry = botFunctions
+      .createOrders(
+        this.usdRateQuote.get(s) ?? 0,
+        orderPrice,
+        true,
+        undefined,
+        undefined,
+        this.getBalances(s),
+        true,
+        [],
+        true,
+        0,
+        0,
+        0,
+        position.dynamicAr ?? [],
+      )
+      .find((o) => o.type === DCAOrderTypeEnum.bo)
+    if (!entry || !(entry.qty > 0)) {
+      return refuse()
+    }
+    let d = cloneDealForProcessing(position)
+    const order: FullGrid & { dealId: string } = {
+      ...entry,
+      id: botFunctions.utils.id(20),
+      startTime: time,
+      filledTime: time,
+      dealId: d.id,
+      positionEntry: true,
+    }
+    Strategy.lastOpenedDeal = time
+    Strategy.lastOpenedDealPerSymbol.set(s, time)
+    this.updatePositionWithOrder(order, s)
+    // the engine's `roa` branch: the entry adds to what the deal set aside
+    // (initial balances) and the fill moves it into the position
+    const cost = order.qty * order.price
+    if (this.long) {
+      d.initialBalance.quote += cost
+    } else {
+      d.initialBalance.base += order.qty
+    }
+    // §6.2: the position's capital grows with every entry
+    d.usage.max = {
+      base:
+        d.usage.max.base +
+        (this.futures
+          ? this.coinm
+            ? order.qty
+            : 0
+          : this.long
+            ? 0
+            : order.qty),
+      quote:
+        d.usage.max.quote +
+        (this.futures ? (this.coinm ? 0 : cost) : this.long ? cost : 0),
+    }
+    d.filledOrders = [...d.filledOrders, order]
+    d.lastPrice = order.price
+    d.lastTime = time
+    // §3.4.1 / §3.4.2
+    d.positionEntries = positionEntriesOf(d) + 1
+    d.lastEntryPrice = order.price
+    d.lastEntryTime = time
+    const complete = d.levels.complete + 1
+    d.levels = {
+      all: Math.max(d.levels.all, complete),
+      complete,
+      max: Math.max(d.levels.max, complete),
+    }
+    // §3.4.3: the target moved — a trail re-bases from the next price, as the
+    // engine does on a safety-order or entry fill
+    d.bestPrice = 0
+    d = this.updateDeal(d, {
+      open: price,
+      high,
+      low,
+      close: price,
+      time,
+      symbol: s,
+    })
+    // §3.4.4: the take profit for the whole position, as after a safety order
+    if (
+      this.settings.useTp &&
+      (this.settings.dealCloseCondition === CloseConditionEnum.tp ||
+        this.tpAr) &&
+      !Strategy.combo
+    ) {
+      const tpOrdersCurrent = this.getTP(d)
+      d.activeOrders = [
+        ...d.activeOrders.filter(this.filterTpOrders()),
+        ...tpOrdersCurrent,
+      ]
+    }
+    d = this.syncOrdersAfterFill(d, time)
+    this.setDeal(d, 'open', s)
+    this.setLastDealPerSymbol(s)
+    this.updateBotMaxUsage()
   }
 
   private getUsdRate(symbol: string, price: number, type?: 'base' | 'quote') {
@@ -3853,7 +4123,8 @@ export abstract class Strategy implements StrategyInterface {
     if (deal) {
       Strategy.lastPricesPerSymbol.set(symbol, {
         avg: deal.avgPrice,
-        entry: deal.startPrice,
+        // 1.12.0: a position's reference is its last entry's fill
+        entry: deal.lastEntryPrice ?? deal.startPrice,
       })
     } else {
       Strategy.lastPricesPerSymbol.delete(symbol)
@@ -4220,49 +4491,58 @@ export abstract class Strategy implements StrategyInterface {
       d.levels.complete = Strategy.combo
         ? Math.max(d.lastFilled, 0)
         : d.levels.complete + filledDCA.length
-      const filledOrderIds = new Set(d.filledOrders.map((fo) => fo.id))
-      d.activeOrders = d.activeOrders.filter((o) => !filledOrderIds.has(o.id))
-      d.ordersHistory = d.ordersHistory.map((o) => {
+      d = this.syncOrdersAfterFill(d, b.time)
+    }
+    return d
+  }
+
+  /**
+   * After a fill that grew the deal (a safety order, or a single-position
+   * entry): drop filled orders from the active ones, close the history rows
+   * of orders that were replaced, add the new ones and move the stop line.
+   */
+  private syncOrdersAfterFill(d: Deal, time: number) {
+    const filledOrderIds = new Set(d.filledOrders.map((fo) => fo.id))
+    d.activeOrders = d.activeOrders.filter((o) => !filledOrderIds.has(o.id))
+    d.ordersHistory = d.ordersHistory.map((o) => {
+      if (
+        (o.type === DCAOrderTypeEnum.dca ||
+          o.type === DCAOrderTypeEnum.bo ||
+          o.type === DCAOrderTypeEnum.tp) &&
+        !o.filledTime
+      ) {
         if (
-          (o.type === DCAOrderTypeEnum.dca ||
-            o.type === DCAOrderTypeEnum.bo ||
-            o.type === DCAOrderTypeEnum.tp) &&
-          !o.filledTime
-        ) {
-          if (
-            !d.activeOrders.find(
-              (g) =>
-                g.price === o.price && g.side === o.side && g.qty === o.qty,
-            )
-          ) {
-            o.filledTime = b.time
-          }
-        }
-        return o
-      })
-      d.ordersHistory = [
-        ...d.ordersHistory,
-        ...d.activeOrders
-          .filter(
-            (g) =>
-              !d.ordersHistory.find(
-                (oh) =>
-                  (oh.type === DCAOrderTypeEnum.dca ||
-                    oh.type === DCAOrderTypeEnum.bo ||
-                    oh.type === DCAOrderTypeEnum.tp ||
-                    oh.type === DCAOrderTypeEnum.grid) &&
-                  !oh.filledTime &&
-                  g.price === oh.price &&
-                  g.side === oh.side &&
-                  g.qty === oh.qty,
-              ),
+          !d.activeOrders.find(
+            (g) => g.price === o.price && g.side === o.side && g.qty === o.qty,
           )
-          .map((o) => ({ ...o, startTime: b.time })),
-      ].map((o) => ({ ...o, dealId: d.id }))
-      if (!Strategy.combo) {
-        const slLine = this.getSlHistoryLine(d, b.time)
-        d = this.replaceSlHistoryLine(d, slLine, b.time)
+        ) {
+          o.filledTime = time
+        }
       }
+      return o
+    })
+    d.ordersHistory = [
+      ...d.ordersHistory,
+      ...d.activeOrders
+        .filter(
+          (g) =>
+            !d.ordersHistory.find(
+              (oh) =>
+                (oh.type === DCAOrderTypeEnum.dca ||
+                  oh.type === DCAOrderTypeEnum.bo ||
+                  oh.type === DCAOrderTypeEnum.tp ||
+                  oh.type === DCAOrderTypeEnum.grid) &&
+                !oh.filledTime &&
+                g.price === oh.price &&
+                g.side === oh.side &&
+                g.qty === oh.qty,
+            ),
+        )
+        .map((o) => ({ ...o, startTime: time })),
+    ].map((o) => ({ ...o, dealId: d.id }))
+    if (!Strategy.combo) {
+      const slLine = this.getSlHistoryLine(d, time)
+      d = this.replaceSlHistoryLine(d, slLine, time)
     }
     return d
   }
@@ -4390,6 +4670,22 @@ export abstract class Strategy implements StrategyInterface {
     return { unrealizedProfit, usage }
   }
 
+  /** Open deals' unrealized P&L and usage summed per pair. */
+  public getUnrealizedProfitByPair() {
+    const byPair = new Map<
+      string,
+      { unrealizedProfit: number; usage: number }
+    >()
+    for (const d of Strategy.getDeals('open')) {
+      const up = this.getUnrealizedProfitPerDeal(d)
+      const acc = byPair.get(d.symbol.pair) ?? { unrealizedProfit: 0, usage: 0 }
+      acc.unrealizedProfit += up.unrealizedProfit
+      acc.usage += up.usage
+      byPair.set(d.symbol.pair, acc)
+    }
+    return byPair
+  }
+
   private getSLOrder(d: Deal, b: FullBar): { deal: Deal; order?: FullGrid } {
     const foundInSl =
       this.settings.dealCloseConditionSL === CloseConditionEnum.techInd
@@ -4431,6 +4727,10 @@ export abstract class Strategy implements StrategyInterface {
     let closePrice = 0
     let slOrder: FullGrid | undefined
     let lock = false
+    // whether the close is a stop loss — the live engine's `sl` close
+    // trigger. Trailing take profit and unrealised-P&L indicator closes
+    // are not.
+    let stopLoss = false
     if (
       this.settings.useMultiSl &&
       this.settings.multiSl &&
@@ -4496,6 +4796,9 @@ export abstract class Strategy implements StrategyInterface {
         if (profit) {
           d.profit = profit
         } */
+        if (allFilled) {
+          this.stopLossCloses.add(lastSl)
+        }
         return { deal: d, order: allFilled ? lastSl : undefined }
       }
     } else if (
@@ -4510,6 +4813,7 @@ export abstract class Strategy implements StrategyInterface {
         ) {
           close = true
           closePrice = d.trailingLevel
+          stopLoss = d.trailingMode === TrailingModeEnum.tsl
         }
       }
     } else if (
@@ -4527,6 +4831,7 @@ export abstract class Strategy implements StrategyInterface {
       const diff = this.long ? b.low - refPrice : refPrice - b.high
       if (diff / refPrice - this.userFee * 2 <= sl) {
         close = true
+        stopLoss = true
         closePrice = refPrice * (this.long ? 1 - -sl : 1 + -sl)
       }
     } else if (this.settings.useRiskReward && !Strategy.combo) {
@@ -4539,6 +4844,7 @@ export abstract class Strategy implements StrategyInterface {
           closePrice = order.price
           slOrder = order
           lock = true
+          stopLoss = true
         }
       }
     } else if (this.slAr) {
@@ -4551,6 +4857,7 @@ export abstract class Strategy implements StrategyInterface {
           closePrice = order.price
           slOrder = order
           lock = true
+          stopLoss = true
         }
       }
     } else if (Strategy.combo) {
@@ -4646,6 +4953,7 @@ export abstract class Strategy implements StrategyInterface {
           slPerc >= perc * 100
         ) {
           close = true
+          stopLoss = true
           const requiredPrice = this.profitBase
             ? -(quote * (this.long ? 1 : -1)) /
               (denominator * (slPerc / 100) +
@@ -4666,6 +4974,7 @@ export abstract class Strategy implements StrategyInterface {
           tpPerc <= perc * 100
         ) {
           close = true
+          stopLoss = false
           const requiredPrice = this.profitBase
             ? -(quote * (this.long ? 1 : -1)) /
               (denominator * (tpPerc / 100) +
@@ -4741,8 +5050,17 @@ export abstract class Strategy implements StrategyInterface {
         : undefined
       const slGroupLogicOr = slGroup?.logic === IndicatorsLogicEnum.or
       const tpGroupLogicOr = tpGroup?.logic === IndicatorsLogicEnum.or
-      const slLogicOr = this.settings.stopDealSlLogic === IndicatorsLogicEnum.or
-      const tpLogicOr = this.settings.stopDealLogic === IndicatorsLogicEnum.or
+      // Whether the unrealized-P&L indicator's group can close on its own.
+      const slLogicOr = groupStandsAlone(
+        slGroups,
+        slGroup?.id,
+        this.settings.stopDealSlLogic,
+      )
+      const tpLogicOr = groupStandsAlone(
+        tpGroups,
+        tpGroup?.id,
+        this.settings.stopDealLogic,
+      )
       const slInidcators = foundInSl
         ? this.settings.indicators.filter(
             (i) =>
@@ -4830,6 +5148,9 @@ export abstract class Strategy implements StrategyInterface {
         slOrder = this.getTP(d, slOrder.price, false, true)[0]
       }
       this.updatePositionWithOrder(slOrder, b.symbol)
+      if (stopLoss) {
+        this.stopLossCloses.add(slOrder)
+      }
       return { deal: d, order: slOrder }
     }
     return { deal: d }
@@ -4863,11 +5184,7 @@ export abstract class Strategy implements StrategyInterface {
         value = (foundUnpnl.unpnlValue ?? this.defaultUnpnl) / 100
       }
     }
-    if (
-      section === 'tp' &&
-      (this.settings.stopDealLogic === IndicatorsLogicEnum.and ||
-        !this.settings.stopDealLogic)
-    ) {
+    if (section === 'tp') {
       const foundUnpnl =
         this.settings.dealCloseCondition === CloseConditionEnum.techInd
           ? this.settings.indicators.find(
@@ -4876,7 +5193,20 @@ export abstract class Strategy implements StrategyInterface {
                 i.section !== IndicatorSection.sl,
             )
           : undefined
-      if (foundUnpnl) {
+      // Applies while the P&L indicator is ANDed with others; a P&L group
+      // standing alone between ORs closes by itself instead.
+      const unpnlAnded =
+        !!foundUnpnl &&
+        !groupStandsAlone(
+          this.settings.indicatorGroups.filter(
+            (g) =>
+              g.action === IndicatorAction.closeDeal &&
+              g.section !== IndicatorSection.sl,
+          ),
+          foundUnpnl.groupId,
+          this.settings.stopDealLogic,
+        )
+      if (foundUnpnl && unpnlAnded) {
         isGt =
           (foundUnpnl.unpnlCondition ?? this.defaultUnpnlCondition) ===
           IndicatorStartConditionEnum.gt
@@ -4893,20 +5223,28 @@ export abstract class Strategy implements StrategyInterface {
 
   closeAllDealForAllSymbols(lastTime?: number) {
     for (const symbol of this.symbols.keys()) {
-      const lastPrice = Strategy.lastPrice.get(symbol)
-      if (!lastPrice) {
-        continue
-      }
-      const b: FullBar = {
-        open: lastPrice,
-        close: lastPrice,
-        high: lastPrice,
-        low: lastPrice,
-        time: lastTime || Date.now(),
-        symbol,
-      }
-      this.closeAllDeals(b, true, false, true)
+      this.closeAllDealsForPair(symbol, lastTime)
     }
+  }
+
+  getOpenDealIdsForPair(pair: string): string[] {
+    return Strategy.getDeals('open', pair).map((d) => d.id)
+  }
+
+  closeAllDealsForPair(pair: string, lastTime?: number) {
+    const lastPrice = Strategy.lastPrice.get(pair)
+    if (!lastPrice) {
+      return
+    }
+    const b: FullBar = {
+      open: lastPrice,
+      close: lastPrice,
+      high: lastPrice,
+      low: lastPrice,
+      time: lastTime || Date.now(),
+      symbol: pair,
+    }
+    this.closeAllDeals(b, true, false, true)
   }
 
   closeAllDeals(b: FullBar, sl = false, ignoreTp = false, stop = false) {
@@ -5165,6 +5503,20 @@ export abstract class Strategy implements StrategyInterface {
     Strategy.previousDeal = d
     Strategy.lastClosedDeal = b.time
     Strategy.lastClosedDealPerSymbol.set(d.symbol.pair, b.time)
+    const matched: CooldownStopTriggerEnum[] = []
+    if ((tpOrder && this.stopLossCloses.has(tpOrder)) || liquidationPrice) {
+      matched.push(CooldownStopTriggerEnum.sl)
+    }
+    if (profit && profit.total < 0) {
+      matched.push(CooldownStopTriggerEnum.loss)
+    }
+    for (const trigger of matched) {
+      Strategy.lastClosedDealByTrigger.set(trigger, b.time)
+      const perSymbol =
+        Strategy.lastClosedDealByTriggerPerSymbol.get(trigger) ?? new Map()
+      perSymbol.set(d.symbol.pair, b.time)
+      Strategy.lastClosedDealByTriggerPerSymbol.set(trigger, perSymbol)
+    }
     this.setLastDealPerSymbol(d.symbol.pair, d.id)
     return { deal: d, closePrice }
   }
@@ -5324,94 +5676,81 @@ export abstract class Strategy implements StrategyInterface {
     const quoteUsd = quoteBalance * quoteRate
     const rate = this.profitBase ? baseRate : quoteRate
     const balanceUsd = this.math.round(baseUsd + quoteUsd)
-    const shared = this.long ? quoteUsd : baseUsd
-    if (!this.futures && !openDeal.length) {
+    const shared = this.futures
+      ? this.coinm
+        ? baseUsd
+        : quoteUsd
+      : this.long
+        ? quoteUsd
+        : baseUsd
+    if (!openDeal.length) {
       return this.replacePortfolioValue(time, balanceUsd, shared)
     }
+    // futures too: the per-symbol position's entry is a blend that drifts from
+    // the open deals' own entries as other deals close, and it must not be
+    // counted once per open deal — sum each open deal's own PnL instead
     let value = 0
-    if (!this.futures) {
-      for (const o of openDeal) {
-        const price = _price
-        const tp = this.getTP(o, price, true, false)[0]
-        const { price: tpPrice } = tp
-        const qty = tp?.qty ?? 0
-        if (qty === 0) {
-          continue
-        }
-        const filledOrders = o.filledOrders.filter(
-          (fo) =>
-            fo.type &&
-            [DCAOrderTypeEnum.dca, DCAOrderTypeEnum.bo].includes(fo.type),
-        )
-        const filledTPOrders = o.filledOrders.filter(
-          (fo) =>
-            fo.type &&
-            [DCAOrderTypeEnum.tp, DCAOrderTypeEnum.sl].includes(fo.type),
-        )
-        const quote = Strategy.combo
-          ? (this.long
-              ? o.initialBalance.quote - o.currentBalance.quote
-              : o.currentBalance.quote) +
-            (this.profitBase ? 0 : o.profit.total * (this.long ? 1 : -1))
-          : filledOrders.reduce((acc, fo) => (acc += fo.qty * fo.price), 0) -
-            filledTPOrders.reduce((acc, fo) => (acc += fo.qty * fo.price), 0)
-        const base = Strategy.combo
-          ? this.long
-            ? o.currentBalance.base
-            : o.initialBalance.base - o.currentBalance.base
-          : filledOrders.reduce((acc, fo) => (acc += fo.qty), 0) -
-            filledTPOrders.reduce((acc, fo) => (acc += fo.qty), 0)
-        const comboBase =
-          quote / tpPrice +
-          (this.profitBase ? o.profit.total * (this.long ? 1 : -1) : 0)
-        const quoteTp = qty * tpPrice
-        const commission = Strategy.combo
-          ? this.profitBase
-            ? qty * this.userFee
-            : qty * tpPrice * this.userFee
-          : o.filledOrders.reduce(
-              (acc, v) =>
-                (acc += this.profitBase
-                  ? v.qty * this.userFee
-                  : v.qty * v.price * this.userFee),
-              0,
-            )
-        const unPnl =
-          o.profit.total +
-          (Strategy.combo
-            ? (this.profitBase ? base - comboBase : quoteTp - quote) *
-              (this.long ? 1 : -1)
-            : (this.profitBase
-                ? base -
-                  qty +
-                  ((qty * tpPrice - quote) / tpPrice) * (this.long ? 1 : -1)
-                : qty * tpPrice -
-                  quote +
-                  (qty - base) * tpPrice * (this.long ? 1 : -1)) *
-              (this.long ? 1 : -1)) -
-          commission
-        value += unPnl * rate
-      }
-      if (isNaN(value)) {
-        value = 0
-      }
-      return this.replacePortfolioValue(
-        time,
-        this.math.round(value + balanceUsd),
-        shared,
-      )
-    }
     for (const o of openDeal) {
       const price = _price
-      const position = Strategy.position.get(o.symbol.pair)
-      if (position) {
-        const unPnL =
-          (position?.side === PositionSide.LONG
-            ? price * position.qty - position.entryPrice * position.qty
-            : position.entryPrice * position.qty - price * position.qty) *
-          quoteRate
-        value += unPnL
+      const tp = this.getTP(o, price, true, false)[0]
+      const { price: tpPrice } = tp
+      const qty = tp?.qty ?? 0
+      if (qty === 0) {
+        continue
       }
+      const filledOrders = o.filledOrders.filter(
+        (fo) =>
+          fo.type &&
+          [DCAOrderTypeEnum.dca, DCAOrderTypeEnum.bo].includes(fo.type),
+      )
+      const filledTPOrders = o.filledOrders.filter(
+        (fo) =>
+          fo.type &&
+          [DCAOrderTypeEnum.tp, DCAOrderTypeEnum.sl].includes(fo.type),
+      )
+      const quote = Strategy.combo
+        ? (this.long
+            ? o.initialBalance.quote - o.currentBalance.quote
+            : o.currentBalance.quote) +
+          (this.profitBase ? 0 : o.profit.total * (this.long ? 1 : -1))
+        : filledOrders.reduce((acc, fo) => (acc += fo.qty * fo.price), 0) -
+          filledTPOrders.reduce((acc, fo) => (acc += fo.qty * fo.price), 0)
+      const base = Strategy.combo
+        ? this.long
+          ? o.currentBalance.base
+          : o.initialBalance.base - o.currentBalance.base
+        : filledOrders.reduce((acc, fo) => (acc += fo.qty), 0) -
+          filledTPOrders.reduce((acc, fo) => (acc += fo.qty), 0)
+      const comboBase =
+        quote / tpPrice +
+        (this.profitBase ? o.profit.total * (this.long ? 1 : -1) : 0)
+      const quoteTp = qty * tpPrice
+      const commission = Strategy.combo
+        ? this.profitBase
+          ? qty * this.userFee
+          : qty * tpPrice * this.userFee
+        : o.filledOrders.reduce(
+            (acc, v) =>
+              (acc += this.profitBase
+                ? v.qty * this.userFee
+                : v.qty * v.price * this.userFee),
+            0,
+          )
+      const unPnl =
+        o.profit.total +
+        (Strategy.combo
+          ? (this.profitBase ? base - comboBase : quoteTp - quote) *
+            (this.long ? 1 : -1)
+          : (this.profitBase
+              ? base -
+                qty +
+                ((qty * tpPrice - quote) / tpPrice) * (this.long ? 1 : -1)
+              : qty * tpPrice -
+                quote +
+                (qty - base) * tpPrice * (this.long ? 1 : -1)) *
+            (this.long ? 1 : -1)) -
+        commission
+      value += unPnl * rate
     }
     if (isNaN(value)) {
       value = 0
@@ -5419,7 +5758,7 @@ export abstract class Strategy implements StrategyInterface {
     return this.replacePortfolioValue(
       time,
       this.math.round(value + balanceUsd),
-      this.coinm ? baseUsd : quoteUsd,
+      shared,
     )
   }
 
@@ -5656,6 +5995,11 @@ export abstract class Strategy implements StrategyInterface {
       }
     }
     this.checkPosition(b)
+    this.updateBotMaxUsage()
+  }
+
+  /** The bot's peak usage over its open deals (after every bar, and an entry). */
+  private updateBotMaxUsage() {
     const openDeals = Strategy.getDeals('open')
     if ((this.long || this.futures) && !this.coinm) {
       const all = openDeals.reduce(
@@ -6476,6 +6820,7 @@ export abstract class Strategy implements StrategyInterface {
         dealId: o.dealId,
         type: o.type,
         minigridId: o.minigridId,
+        ...(o.positionEntry ? { positionEntry: true } : {}),
       })),
       ordersHistory: [...d.ordersHistory, ...d.finishedOrdersHistory].map(
         (o) => ({
@@ -6506,6 +6851,7 @@ export abstract class Strategy implements StrategyInterface {
       volume: d.volume,
       equity: d.equity,
       equityInAsset: d.equityInAsset,
+      ...(d.positionEntries ? { positionEntries: d.positionEntries } : {}),
     }))
   }
 
@@ -6592,11 +6938,14 @@ export abstract class Strategy implements StrategyInterface {
       !isNaN(+maxDealsPerPair) &&
       +maxDealsPerPair >= 0 &&
       !Strategy.multi &&
-      useMulti
+      useMulti &&
+      !this.singlePosition
     ) {
       maxNumberOfOpenDeals = +maxDealsPerPair
     }
     maxTheoreticalUsage *= +maxNumberOfOpenDeals
+    // 1.12.0: a position may hold up to its entry limit
+    maxTheoreticalUsage *= this.positionBudgetEntries
     maxTheoreticalUsage /= this.leverage
     const precision = this.precision.values().next().value ?? 8
     const precisionQuote = this.precisionQuote.values().next().value ?? 8

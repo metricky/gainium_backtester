@@ -11,6 +11,8 @@ import type {
   DCResult,
   OBFVGResult,
   LongWickResult,
+  OTEResult,
+  SessionLevelsResult,
 } from '@gainium/indicators'
 
 export const DirName = `../../tmp-backtester`
@@ -56,16 +58,39 @@ export enum IndicatorEnum {
   obfvg = 'OBFVG',
   session = 'SESSION',
   lw = 'LW',
+  ote = 'OTE',
 }
 
 export enum SessionRuleEnum {
   in = 'in',
   out = 'out',
+  /** Price levels: compare two session levels (a candle indicator, not a clock filter) */
+  levels = 'levels',
+}
+
+/** A value a Session "Price levels" condition can read. */
+export enum SessionLevelEnum {
+  prevOpen = 'prevOpen',
+  prevHigh = 'prevHigh',
+  prevMid = 'prevMid',
+  prevLow = 'prevLow',
+  prevClose = 'prevClose',
+  curOpen = 'curOpen',
+  /** (highest high + lowest low) / 2 of the session in progress so far */
+  curMid = 'curMid',
+  price = 'price',
 }
 
 export enum LWValueEnum {
   top = 'top',
   bottom = 'bottom',
+  any = 'any',
+}
+
+/** Which leg direction an OTE Levels condition reads. */
+export enum OTELegEnum {
+  bullish = 'bullish',
+  bearish = 'bearish',
   any = 'any',
 }
 
@@ -124,6 +149,27 @@ export enum IndicatorStartConditionEnum {
   lt = 'lt',
   /** value-type indicators only: indicatorValue < value < indicatorValue2 */
   bw = 'bw',
+}
+
+/**
+ * What a smoothed oscillator condition compares (only when `smoothing` is on):
+ * - `value` (default): the condition reads the smoothed line instead of the
+ *   raw one, against indicatorValue / percentile as usual.
+ * - `line`: the raw line against the smoothed line (gt / lt / cu / cd); the
+ *   value fields are ignored and `bw` never fires. Percentile overrides it.
+ */
+export enum SmoothingCompareEnum {
+  value = 'value',
+  line = 'line',
+}
+
+/**
+ * Oscillator smoothing on an indicator config. Only the single-line
+ * oscillators (SMOOTHABLE_INDICATORS in @gainium/indicators) use it.
+ */
+export type Smoothing = {
+  smoothing?: string | null
+  smoothingLength?: number | null
 }
 
 export enum ExchangeIntervals {
@@ -190,7 +236,7 @@ export type MAResult = {
   price: number
 }
 
-type Percentile = {
+export type Percentile = {
   percentile?: boolean
   percentileLookback?: number
   percentilePercentage?: number
@@ -226,6 +272,15 @@ export enum RangeType {
 
 export type IndicatorConfigBackTesting =
   | { type: IndicatorEnum.lw; lwThreshold: number; lwMaxDuration: number }
+  | { type: IndicatorEnum.ote; oteLeftBars: number; oteMinLegSize: number }
+  | {
+      type: IndicatorEnum.session
+      sessionRule: SessionRuleEnum.levels
+      sessionDays: number[]
+      sessionStart?: string
+      sessionEnd?: string
+      sessionTimezone?: string
+    }
   | { type: IndicatorEnum.obfvg }
   | { type: IndicatorEnum.dc; length: number }
   | {
@@ -266,7 +321,8 @@ export type IndicatorConfigBackTesting =
     }
   | ({
       type: IndicatorEnum.ao
-    } & Percentile)
+    } & Percentile &
+      Smoothing)
   | ({
       type: IndicatorEnum.kc | IndicatorEnum.kcpb
       interval: number
@@ -274,12 +330,14 @@ export type IndicatorConfigBackTesting =
       ma?: MAEnum
       range?: RangeType
       rangeLength?: number
-    } & Percentile)
+    } & Percentile &
+      Smoothing)
   | ({
       type: IndicatorEnum.mom
       interval: number
       source: string
-    } & Percentile)
+    } & Percentile &
+      Smoothing)
   | {
       type: IndicatorEnum.bbwp
       interval: number
@@ -296,14 +354,16 @@ export type IndicatorConfigBackTesting =
         | IndicatorEnum.atr
         | IndicatorEnum.adr
       interval: number
-    } & Percentile)
+    } & Percentile &
+      Smoothing)
   | ({
       type: IndicatorEnum.bbw | IndicatorEnum.bb | IndicatorEnum.bbpb
       interval: number
       bbwMult?: number
       bbwMa?: MAEnum
       bbwMaLength?: number
-    } & Percentile)
+    } & Percentile &
+      Smoothing)
   | ({
       type: IndicatorEnum.macd
       longInterval: number
@@ -352,7 +412,8 @@ export type IndicatorConfigBackTesting =
       type: IndicatorEnum.vo
       voLong: number
       voShort: number
-    } & Percentile)
+    } & Percentile &
+      Smoothing)
   | ({
       type: IndicatorEnum.mar
       mar1type: MAEnum
@@ -360,14 +421,17 @@ export type IndicatorConfigBackTesting =
       mar2type: MAEnum
       mar2length: number
     } & Percentile &
-      TrendFilter)
+      TrendFilter &
+      Smoothing)
   | ({
       type: IndicatorEnum.uo
       fast: number
       middle: number
       slow: number
-    } & Percentile)
+    } & Percentile &
+      Smoothing)
   | { type: IndicatorEnum.lw; lwThreshold: number; lwMaxDuration: number }
+  | { type: IndicatorEnum.ote; oteLeftBars: number; oteMinLegSize: number }
 
 type PercentileResult = {
   percentile?: number
@@ -436,7 +500,9 @@ export type IndicatorHistory = { time: number } & (
   | { type: IndicatorEnum.psar; value: { psar: number; price: number } }
   | { type: IndicatorEnum.dc; value: DCResult }
   | { type: IndicatorEnum.lw; value: LongWickResult }
-  | { type: IndicatorEnum.session; value: boolean }
+  | { type: IndicatorEnum.ote; value: OTEResult }
+  /** in / out: the clock filter's status; levels: the SessionLevels result */
+  | { type: IndicatorEnum.session; value: boolean | SessionLevelsResult }
 )
 
 export type SettingsIndicators = {
@@ -531,6 +597,18 @@ export type SettingsIndicators = {
   factor?: number
   atrLength?: number
   stCondition?: STConditionEnum
+  /**
+   * RSI, CCI, MFI, WR, UO, MOM, AO, ADX, BBPB, KCPB, BBW, VO, MAR only.
+   * Moving average over the indicator's main line: 'sma' | 'ema' | 'wma' |
+   * 'dema' | 'tema' | 'hma' | 'rma' (case-insensitive). Missing, null,
+   * 'none' or anything else = off (unchanged behaviour). Ignored on other
+   * indicator types.
+   */
+  smoothing?: string | null
+  /** Smoothing length (1..1000); missing, null, 0 or out of range = off. */
+  smoothingLength?: number | null
+  /** Missing / null = 'value'. See SmoothingCompareEnum. */
+  smoothingCompare?: SmoothingCompareEnum | null
   pcUp?: string
   pcDown?: string
   pcCondition?: PCConditionEnum
@@ -559,10 +637,26 @@ export type SettingsIndicators = {
   obfvgRef?: OBFVGRefEnum
   sessionDays?: number[]
   sessionRule?: SessionRuleEnum
+  /** Local HH:MM in sessionTimezone; with sessionEnd, limits the session to those hours. */
+  sessionStart?: string
+  sessionEnd?: string
+  /** IANA time zone the session hours and days are read in (default UTC). */
+  sessionTimezone?: string
+  /** Session Price levels: left operand (default price). */
+  sessionLevelA?: SessionLevelEnum
+  /** Session Price levels: right operand (default prevHigh). */
+  sessionLevelB?: SessionLevelEnum
   lwThreshold?: string
   lwMaxDuration?: string
   lwValue?: LWValueEnum
   lwCondition?: LWConditionEnum
+  /** OTE Levels: bars to the left a swing must dominate. */
+  oteLeftBars?: string
+  /** OTE Levels: minimum leg size, % of the leg's low. */
+  oteMinLegSize?: string
+  /** OTE Levels: retracement level price is compared with (0 = leg end, 1 = origin). */
+  oteLevel?: string
+  oteLeg?: OTELegEnum
 }
 
 export enum LWConditionEnum {
@@ -740,6 +834,13 @@ export enum CooldownOptionsEnum {
   bot = 'bot',
 }
 
+/** Which closed deals start the cooldown after deal stop. */
+export enum CooldownStopTriggerEnum {
+  any = 'any',
+  sl = 'sl',
+  loss = 'loss',
+}
+
 export enum BaseSlOnEnum {
   start = 'start',
   avg = 'avg',
@@ -760,6 +861,12 @@ export type SettingsIndicatorGroup = {
   logic: IndicatorsLogicEnum
   action: IndicatorAction
   section?: IndicatorSection
+  /**
+   * How this group attaches to the previous group of the same action and
+   * section (ignored on the first). AND binds tighter than OR. Unset means
+   * the bot-level logic (startDealLogic, stopDealLogic, ...).
+   */
+  join?: IndicatorsLogicEnum
 }
 
 export enum RRSlTypeEnum {
@@ -799,6 +906,12 @@ export interface DCABotSettings extends BaseSettings {
   hodlDay: string
   hodlAt: string
   hodlHourly?: boolean
+  /**
+   * Weekdays a timer may open deals on, 0 = Sunday … 6 = Saturday, in the
+   * user's timezone. Empty or missing means every day. A run that falls on
+   * another day moves to the next allowed one.
+   */
+  hodlWeekdays?: number[]
   hodlNextBuy: number
   maxNumberOfOpenDeals?: string
   indicators: SettingsIndicators[]
@@ -815,6 +928,7 @@ export interface DCABotSettings extends BaseSettings {
   cooldownAfterDealStopUnits?: CooldownUnits
   cooldownAfterDealStopInterval?: number
   cooldownAfterDealStopOption?: CooldownOptionsEnum
+  cooldownAfterDealStopTrigger?: CooldownStopTriggerEnum
   moveSL?: boolean
   moveSLTrigger?: string
   moveSLValue?: string
@@ -923,6 +1037,18 @@ export interface DCABotSettings extends BaseSettings {
   useSeparateMaxDealsOverAndUnderPerSymbol?: boolean
   maxDealsOverPerSymbol?: string
   maxDealsUnderPerSymbol?: string
+  /**
+   * 1.12.0 — single position per pair (DCA only; combo and hedge ignore it).
+   * A start signal on a pair whose position is open adds an ENTRY to it
+   * (sized and filled like the base order) instead of opening a deal. Safety
+   * orders are off while it is on.
+   */
+  singlePosition?: boolean
+  /**
+   * 1.12.0 — most entries a position holds, counting the base order. Missing,
+   * `''` or `'0'` = no limit. Read only with `singlePosition`.
+   */
+  maxPositionEntries?: string
 }
 
 export enum ExitOrderCurrencyEnum {
@@ -1152,6 +1278,8 @@ export type DCAGrid = {
   levelNumber?: number
   minigridBudget?: number
   grey?: boolean
+  /** 1.12.0 — a single-position entry after the base order (type `bo`) */
+  positionEntry?: boolean
 }
 
 export type Asset = {
@@ -1331,6 +1459,15 @@ export type Deal = {
   sizeScope?: 'base' | 'whole'
   /** 1.8.0 — values a host set on this deal; absent = the bot's settings */
   settingsOverride?: DealSettingsOverride
+  /**
+   * 1.12.0 — single position: entries the position holds, counting the base
+   * order (absent on a bot without single position).
+   */
+  positionEntries?: number
+  /** 1.12.0 — fill price of the position's last entry (dynamic filter reference) */
+  lastEntryPrice?: number
+  /** 1.12.0 — bar time of the position's last entry */
+  lastEntryTime?: number
 }
 
 export type PreparedGrid = {
@@ -1345,6 +1482,8 @@ export type PreparedGrid = {
   // ties a grid order to its `mingrids[]` entry.
   type?: DCAOrderTypeEnum
   minigridId?: string
+  /** 1.12.0 — a single-position entry after the base order */
+  positionEntry?: boolean
 }
 
 export type PreparedDeal = {
@@ -1390,6 +1529,8 @@ export type PreparedDeal = {
     base: number
     quote: number
   }
+  /** 1.12.0 — single position: entries the position held, counting the base order */
+  positionEntries?: number
 }
 
 type Balance = {
@@ -1428,6 +1569,13 @@ export type NewDealApprovalContext = {
   price: number
   /** the engine time of the open (bar time) */
   time: number
+  /**
+   * 1.12.0 — set when the request adds an entry to the open position of a
+   * single-position bot instead of opening a deal (`dealId` = the position).
+   * A size multiplier in the answer is ignored for an entry.
+   */
+  positionEntry?: boolean
+  dealId?: string
 }
 
 /** A signal-based (indicator) take-profit close about to happen. */
@@ -1998,6 +2146,18 @@ export interface HedgeTestBarsInput {
   short: { bar: FullBar[]; interval: ExchangeIntervals }[]
 }
 
+/** One pair closed by the hedge take profit / stop loss: the long and short
+ *  deals that closed together, by their deal ids in longResult/shortResult. */
+export interface HedgeClose {
+  pair: string
+  time: number
+  reason: 'tp' | 'sl'
+  /** The pair's combined unrealized PnL at the close, % of its usage. */
+  perc: number
+  longDealIds: string[]
+  shortDealIds: string[]
+}
+
 export interface HedgeBacktestingResult {
   longResult: DCABacktestingResult
   shortResult: DCABacktestingResult
@@ -2005,4 +2165,7 @@ export interface HedgeBacktestingResult {
     DCABacktestingResult,
     'financial' | 'duration' | 'usage' | 'numerical' | 'ratios'
   >
+  /** Pairs the hedge take profit / stop loss closed, in time order. Absent
+   *  on results from versions that did not record them. */
+  hedgeCloses?: HedgeClose[]
 }

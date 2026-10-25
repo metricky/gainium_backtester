@@ -5,6 +5,210 @@ All notable changes to the Gainium Backtester library will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.21.2] - 2026-10-25
+
+### Fixed
+
+- **A percentile condition saved without a lookback or percentile** ran with
+  no percentile at all; it now uses the live engine's 150 and 80.
+- **ATH Drawdown with no Value** falls back to 10 (the form's default), not 70,
+  as the live engine does.
+
+## [1.21.1] - 2026-10-25
+
+### Fixed
+
+- **ATH Drawdown "between": the upper value is read as a drawdown too.** The
+  drawdown is negative and its Value was already compared as minus the
+  entered number, but the second bound was compared as entered, so "between
+  3 and 8" tested -3% to +8% and held for any drawdown under 3%. Both bounds
+  are now drawdowns, matching the live bot.
+
+## [1.21.0] - 2026-10-24
+
+### Added
+
+- **Session "Price levels": current session midpoint (`SessionLevelEnum.curMid`).**
+  The (highest high + lowest low) / 2 of the session in progress so far,
+  including the latest candle; it moves as the session makes new highs and
+  lows and has no value outside the session. Crossings against it count like
+  against a moving average, within one session. Requires
+  `@gainium/indicators` 1.9.0.
+
+## [1.20.0] - 2026-10-24
+
+### Added
+
+- **Session "Price levels" rule (`SessionRuleEnum.levels`).** A Session
+  indicator with rule `levels` compares two session levels
+  (`SessionLevelEnum`: previous session open / high / midpoint / low / close,
+  current session open, price) chosen by `sessionLevelA` (default `price`)
+  and `sessionLevelB` (default `prevHigh`) with `indicatorCondition` (`cd`,
+  `cu`, `gt`, `lt`) on `indicatorInterval` candles. Built on
+  `@gainium/indicators` 1.8.0's `SessionLevels`, fed with each candle's open
+  time; the signal is that package's `sessionLevelsCondition`, the same
+  decision the live engine uses. It fires only inside the session window.
+
+### Changed
+
+- The Session in / out clock filter now handles only rules `in` / `out`
+  (missing = `in`), and every such Session in a bot is stamped from its own
+  settings, so a bot can combine an in / out Session with Price-levels
+  Sessions. In / out behaviour is unchanged.
+
+## [1.19.0] - 2026-10-24
+
+### Added
+
+- **Discount / Premium OTE Levels (`IndicatorEnum.ote`).** Settings
+  `oteLeftBars` (default 10), `oteMinLegSize` (% of the leg's low, default
+  1), `oteLevel` (retracement, default 0.705), `oteLeg`
+  (`bullish` / `bearish` / `any`) and `indicatorCondition` (`cd`, `cu`, `gt`,
+  `lt`). Built on `@gainium/indicators` 1.7.0's `OTELevels`; the signal is
+  that package's `oteCondition`, the same decision the live engine uses.
+
+## [1.18.0] - 2026-10-23
+
+### Added
+
+- **Session hours in backtests.** The Session indicator reads
+  `sessionStart`, `sessionEnd` (local `HH:MM`) and `sessionTimezone` (IANA,
+  default UTC) and passes them to `@gainium/indicators` 1.6.0's
+  `isInSession`, so a backtest opens deals only inside the session's hours.
+  Settings without them keep the whole-day behaviour.
+
+## [1.17.0] - 2026-10-19
+
+### Added
+
+- **Hedge results record which deals the hedge TP/SL closed together.**
+  `HedgeBacktestingResult.hedgeCloses` lists every pair the hedge take profit
+  or stop loss closed: the time, `tp` or `sl`, the pair's combined result in %
+  of its usage, and the ids of the long and short deals that closed (ids into
+  `longResult.deals` / `shortResult.deals`). The field is optional; results
+  and the engine's math are otherwise unchanged.
+
+## [1.16.1] - 2026-10-18
+
+### Fixed
+
+- **A 1x futures short is liquidated when the price doubles.** At leverage 1
+  a short's liquidation price was its entry divided by the fee, thousands of
+  times the entry, so it was never reached and a losing short could run past
+  −100% (a real 1x short loses all of its margin when the price doubles). It
+  is now liquidated at twice its entry. 1x longs and leverage above 1x are
+  unchanged.
+
+## [1.16.0] - 2026-10-18
+
+### Added
+
+- **Timer start on selected weekdays.** DCA `hodlWeekdays` (0 = Sunday … 6 =
+  Saturday, in the user's timezone) limits a timer to those days. A run that
+  falls on another day opens no deal and moves to the next selected day: a
+  daily timer to its set time that day, an hourly one to the first hour of
+  it. Empty or missing keeps every day, as before.
+
+## [1.15.2] - 2026-10-18
+
+### Fixed
+
+- **Hedge take profit / stop loss is judged per pair.** On a multi-pair hedge
+  the combined TP/SL summed every open deal of every pair and closed them all
+  at once, so a pair past its target stayed open while the rest of the basket
+  lagged. Each pair's long and short deals are now one hedge: when that pair's
+  combined P&L reaches the TP or SL, only its deals close. A pair with one leg
+  open is judged on that leg alone. Single-pair hedges are unchanged.
+
+## [1.15.1] - 2026-10-12
+
+### Fixed
+
+- **Hourly timer skipped an entry at the autumn clock change (DCA).** A timer
+  repeating every N hours advanced by N hours of local clock time, so the hour
+  the clock repeats when daylight saving ends got no deal. It now advances by
+  N elapsed hours, like the live bot. Daily timers are unchanged and keep
+  firing at the chosen local time.
+
+## [1.15.0] - 2026-10-12
+
+### Added
+
+- **Per-group AND/OR between indicator groups (DCA / Combo).** An indicator
+  group entry may carry `join: 'and' | 'or'`: how it attaches to the previous
+  group of the same action and section (ignored on the first). AND binds
+  tighter than OR, so groups A, B (`join: 'and'`), C (`join: 'or'`) evaluate as
+  `(A and B) or C`. Groups without `join` use the bot-level logic
+  (`startDealLogic`, `stopDealLogic`, ...), so existing settings backtest
+  unchanged. The unrealized-P&L close check reads the same joins.
+
+## [1.14.0] - 2026-10-12
+
+### Added
+
+- **Oscillator smoothing (DCA / Combo).** Three new optional fields on an
+  indicator entry of type RSI, CCI, MFI, WR, UO, MOM, AO, ADX, BBPB, KCPB,
+  BBW, VO or MAR:
+  - `smoothing`: `'sma' | 'ema' | 'wma' | 'dema' | 'tema' | 'hma' | 'rma'`
+    (case-insensitive). Missing, null, `'none'` or any other value = off.
+  - `smoothingLength`: length of that average (1 to 1000). Missing, null,
+    `0` or out of range = off.
+  - `smoothingCompare`: `'value'` (default when missing) or `'line'`.
+
+  With smoothing on and `'value'`, every condition of that indicator (`cu`,
+  `cd`, `gt`, `lt`, `bw` and percentile mode) reads the smoothed line
+  instead of the indicator's own line, and the percentile ranks the smoothed
+  line. With `'line'` (and percentile off) the condition compares the
+  indicator's own line against the smoothed line: `gt` above, `lt` below,
+  `cu` / `cd` crossing it, with the same crossing rule as value crossings.
+  The value fields are ignored in that mode and `bw` never fires.
+  Percentile mode overrides `'line'`. The warm-up grows by the average's
+  run-up. Other indicator types, including cross-oscillator (`xo`) entries,
+  ignore the fields. The MAR trend filter keeps reading the unsmoothed
+  ratio.
+- `SmoothingCompareEnum` and the `Smoothing` config mix-in.
+
+### Unchanged
+
+- A bot whose smoothing is missing or off produces exactly the same
+  backtest as before, for every type above (pinned by golden results
+  recorded from 1.13.0, plain and percentile, eight off-variants each).
+
+### Requires
+
+- `@gainium/indicators` 1.5.0 or later (oscillator smoothing support).
+
+## [1.13.0] - 2026-10-12
+
+### Added
+
+- **Cooldown after deal stop — trigger (DCA / Combo).** New setting `cooldownAfterDealStopTrigger`: `any` (default, and the behaviour when missing) starts the cooldown after every closed deal; `sl` only after a stop-loss close (fixed, multi, trailing, risk/reward and ATR/ADR stop loss, or a liquidation); `loss` only after a deal that closed with a negative net profit. A conditional cooldown is measured from the last close that matched it, so a winning close inside the window does not shorten it. Trailing take profit and unrealised-P&L indicator closes are not stop losses.
+
+## [1.12.1] - 2026-10-09
+
+### Fixed
+
+- Linear futures grid bots with a percentage take profit or stop loss valued the open position as `qty × (price − entry) / entry × price` when checking the trigger, while the close books `qty × (price − entry)`. A long's loss was understated, so the stop fired past its threshold (a short's fired early). The trigger now uses the same value the close realizes, as live bots do.
+- The futures force close on a `stopAndSell` take profit or stop loss now pays the trading fee, like every other fill.
+
+## [1.12.0] - 2026-10-08
+
+### Added
+
+- **Single position per pair (DCA).** New settings `singlePosition` and `maxPositionEntries` (a string; `''` / `'0'` = no limit, counting the base order). While `singlePosition` is on, a bot holds at most one open deal per pair: a start signal on a pair whose position is open — ASAP, indicators, timer, multi-pair, or `hostRequestEntry` — adds an **entry** to it instead of opening a deal. An entry is sized and filled like the base order (same size, market fill at the price that start condition fills base orders at, same slippage and fee) and grows the position like a safety-order fill: average, balances and usage are recalculated, the take profit is rebuilt for the whole position (multi-TP re-split, same fee adjustment) and a trailing take profit's best price is reset.
+  - Entry gates: one entry per bar per pair (none on the bar the position opened), `maxPositionEntries`, the static price filter (unchanged), the dynamic price filter measured from the **last entry's** fill price, cooldown after deal start counted from the last entry, cooldown after deal stop, and the host's `approveNewDeal` (the context carries `positionEntry: true` and `dealId`; a size multiplier is not applied to entries).
+  - `maxNumberOfOpenDeals` counts positions (pairs); `maxDealsPerPair` is ignored. Safety orders are off (`useDca` is treated as false).
+  - On ASAP the entry is evaluated at the bar's close **after** the bar was checked against the open position, so a take profit rebuilt from a close-price fill is never tested against that bar's earlier high or low.
+  - A position is one deal in every per-deal statistic. Its peak usage grows with its entries; the modelled bot budget provisions `maxPositionEntries` entries per position.
+  - Deals carry `positionEntries`, entry orders carry `positionEntry: true`. Combo and hedge bots ignore the setting.
+  - Bots without the setting produce byte-identical results (golden fingerprints from 1.11.1).
+
+## [1.11.1] - 2026-10-07
+
+### Fixed
+
+- Futures DCA and combo backtests: the equity curve added the whole position's unrealized PnL once for every open deal, valued from the position's blended entry price instead of each deal's own fills. With several deals open the curve swung far above and below the real equity and could go negative, inflating the max equity drawdown. Each open deal is now valued from its own fills, as on spot.
+
 ## [1.11.0] - 2026-10-06
 
 ### Added
