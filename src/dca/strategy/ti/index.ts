@@ -27,7 +27,6 @@ import {
   StartConditionEnum,
   CloseConditionEnum,
   BotStartTypeEnum,
-  PCConditionEnum,
   ppValueEnum,
   ppValueTypeEnum,
   ScaleDcaTypeEnum,
@@ -38,6 +37,12 @@ import {
   OBFVGValueEnum,
   SessionRuleEnum,
   LWConditionEnum,
+  ADXModeEnum,
+  VWAPAnchorEnum,
+  VWAPLineEnum,
+  KDJLineEnum,
+  KDJCompareToEnum,
+  CandleSourceEnum,
 } from '../../../types'
 
 import type {
@@ -54,6 +59,7 @@ import {
   DIVResult,
   OBFVGResult,
   PCResult,
+  priceChangeCondition,
   PercentileResult,
   PriorPivotResult,
   QFLResult,
@@ -65,6 +71,23 @@ import {
   sessionLevelsCondition,
   SmoothedResult,
   isInSession,
+  ADXResult,
+  dmiCondition,
+  KDJResult,
+  kdjCondition,
+  VWAPResult,
+  vwapCondition,
+  resolveVWAPAnchor,
+  trendFilterCondition,
+  CandleResult,
+  candleCondition,
+  resolveCandleSource,
+  OrderBlockResult,
+  orderBlockCondition,
+  resolveOBSwingLength,
+  SqueezeResult,
+  squeezeCondition,
+  resolveSqueezeSettings,
 } from '@gainium/indicators'
 
 type Status = {
@@ -81,6 +104,91 @@ type Status = {
  */
 const isClockSession = (i: SettingsIndicators) =>
   i.type === IndicatorEnum.session && i.sessionRule !== SessionRuleEnum.levels
+
+/** A stored optional number: missing / null / '' is unset (undefined). */
+const setNumber = (v: number | string | null | undefined) =>
+  v === undefined || v === null || v === '' ? undefined : +v
+
+/**
+ * The indicator config of the types and modes added in 1.24.0 / 1.25.0
+ * (KDJ, VWAP, the MA trend filter, ADX DMI mode, Candle colour, Order
+ * Blocks, Squeeze Momentum, Divergence pivots), applied over the config the
+ * build loop makes for the entry. Everything else — and an MA without the
+ * trend filter, an ADX without DMI mode, a Divergence without pivot fields —
+ * is returned untouched, so it builds as before.
+ */
+const withIndicatorModes = (
+  i: SettingsIndicators,
+  config: IndicatorConfigBackTesting,
+): IndicatorConfigBackTesting => {
+  // math only, defaulted as the indicators package's factory does; the
+  // colour / count / trigger, side / level and signal / momentum are
+  // condition settings
+  if (i.type === IndicatorEnum.candle) {
+    return {
+      type: IndicatorEnum.candle,
+      source: resolveCandleSource(i.candleSource) as string as CandleSourceEnum,
+    }
+  }
+  if (i.type === IndicatorEnum.ob) {
+    return {
+      type: IndicatorEnum.ob,
+      swingLength: resolveOBSwingLength(i.obSwingLength),
+    }
+  }
+  if (i.type === IndicatorEnum.sqz) {
+    return {
+      type: IndicatorEnum.sqz,
+      ...resolveSqueezeSettings(
+        i.sqzLength,
+        i.sqzBBMult,
+        i.sqzKCLength,
+        i.sqzKCMult,
+      ),
+    }
+  }
+  if (config.type === IndicatorEnum.div) {
+    // a pivot / range field reaches the DIV only when it is set, so an entry
+    // without them builds (and warms up) exactly as before
+    const fields = {
+      leftBars: setNumber(i.divPivotLeft),
+      rightBars: setNumber(i.divPivotRight),
+      rangeLower: setNumber(i.divRangeLower),
+      rangeUpper: setNumber(i.divRangeUpper),
+    }
+    const set = Object.fromEntries(
+      Object.entries(fields).filter(([, v]) => v !== undefined),
+    )
+    return Object.keys(set).length ? { ...config, ...set } : config
+  }
+  if (i.type === IndicatorEnum.kdj) {
+    return {
+      type: IndicatorEnum.kdj,
+      kdjLength: +(i.kdjLength || 9),
+      kdjKSmooth: +(i.kdjKSmooth || 3),
+      kdjDSmooth: +(i.kdjDSmooth || 3),
+    }
+  }
+  if (i.type === IndicatorEnum.vwap) {
+    return {
+      type: IndicatorEnum.vwap,
+      vwapAnchor: resolveVWAPAnchor(i.vwapAnchor) as string as VWAPAnchorEnum,
+    }
+  }
+  if (config.type === IndicatorEnum.ma && i.trendFilter) {
+    return {
+      ...config,
+      trendFilter: i.trendFilter,
+      trendFilterLookback: i.trendFilterLookback,
+      trendFilterType: i.trendFilterType,
+      trendFilterValue: i.trendFilterValue,
+    }
+  }
+  if (config.type === IndicatorEnum.adx && i.adxMode === ADXModeEnum.dmi) {
+    return { ...config, dmi: true }
+  }
+  return config
+}
 
 export type Indicator = {
   instance: InternalIndicator
@@ -584,7 +692,9 @@ class TIStrategy extends Strategy implements StrategyInterface {
                                                                                 percentileLookback,
                                                                                 percentilePercentage,
                                                                               } as IndicatorConfigBackTesting)
-        const ind = new InternalIndicator(withSmoothing(i, indicatorConfig))
+        const ind = new InternalIndicator(
+          withSmoothing(i, withIndicatorModes(i, indicatorConfig)),
+        )
         Strategy.indicators.push({
           instance: ind,
           data: [],
@@ -1108,6 +1218,8 @@ class TIStrategy extends Strategy implements StrategyInterface {
             trendFilterType,
             stCondition,
             pcValue,
+            pcValue2,
+            pcCompare,
             ppValue,
             ppType,
             indicatorAction,
@@ -1121,6 +1233,19 @@ class TIStrategy extends Strategy implements StrategyInterface {
             oteLeg,
             sessionLevelA,
             sessionLevelB,
+            adxMode,
+            vwapLine,
+            vwapBandMultiplier,
+            kdjLine,
+            kdjCompareTo,
+            candleColor,
+            candleCount,
+            candleTrigger,
+            obSide,
+            obLevel,
+            sqzSignal,
+            sqzMomentum,
+            sessionLevelsActive,
           },
           data,
         } = i
@@ -1271,12 +1396,11 @@ class TIStrategy extends Strategy implements StrategyInterface {
                     : false
         } else if (type === IndicatorEnum.pc) {
           const [last] = [...data].sort((a, b) => b.time - a.time)
-          const pcCondition =
-            +(pcValue ?? '5') > 0 ? PCConditionEnum.up : PCConditionEnum.down
-          action =
-            (pcCondition === PCConditionEnum.down &&
-              (last.value as PCResult).down) ||
-            (pcCondition === PCConditionEnum.up && (last.value as PCResult).up)
+          action = priceChangeCondition(last?.value as PCResult, {
+            value: pcValue,
+            value2: pcValue2,
+            compare: pcCompare,
+          })
         } else if (type === IndicatorEnum.ote) {
           const [ld, pd] = [...data].sort((a, b) => b.time - a.time)
           action = oteCondition(
@@ -1285,6 +1409,44 @@ class TIStrategy extends Strategy implements StrategyInterface {
             {
               level: +(oteLevel || 0.705),
               leg: oteLeg,
+              condition: indicatorCondition,
+            },
+          )
+        } else if (type === IndicatorEnum.vwap) {
+          // the close against the chosen line, within one anchor period
+          const [ld, pd] = [...data].sort((a, b) => b.time - a.time)
+          action = vwapCondition(
+            ld?.value as VWAPResult,
+            pd?.value as VWAPResult,
+            {
+              line: vwapLine ?? VWAPLineEnum.vwap,
+              bandMultiplier: vwapBandMultiplier ?? 1,
+              condition: indicatorCondition,
+            },
+          )
+        } else if (type === IndicatorEnum.kdj) {
+          // a line against another line or a level, with Stochastic's zone
+          const [ld, pd] = [...data].sort((a, b) => b.time - a.time)
+          action = kdjCondition(
+            ld?.value as KDJResult,
+            pd?.value as KDJResult,
+            {
+              line: kdjLine ?? KDJLineEnum.k,
+              compareTo: kdjCompareTo ?? KDJCompareToEnum.d,
+              level: indicatorValue,
+              condition: indicatorCondition,
+              zone: stochRange,
+              stochUpper,
+              stochLower,
+            },
+          )
+        } else if (type === IndicatorEnum.adx && adxMode === ADXModeEnum.dmi) {
+          // DMI mode: +DI against −DI; indicatorValue is not read
+          const [ld, pd] = [...data].sort((a, b) => b.time - a.time)
+          action = dmiCondition(
+            ld?.value as ADXResult,
+            pd?.value as ADXResult,
+            {
               condition: indicatorCondition,
             },
           )
@@ -1298,6 +1460,44 @@ class TIStrategy extends Strategy implements StrategyInterface {
               a: sessionLevelA,
               b: sessionLevelB,
               condition: indicatorCondition,
+              // missing = only inside the session, as before
+              active: sessionLevelsActive,
+            },
+          )
+        } else if (type === IndicatorEnum.candle) {
+          // the newest candle's colour and run; indicatorCondition is not read
+          const [ld, pd] = [...data].sort((a, b) => b.time - a.time)
+          action = candleCondition(
+            ld?.value as CandleResult,
+            pd?.value as CandleResult,
+            {
+              color: candleColor,
+              count: candleCount,
+              trigger: candleTrigger,
+            },
+          )
+        } else if (type === IndicatorEnum.ob) {
+          // the close against a level of the latest active block of one side;
+          // a crossing needs the same block on both bars
+          const [ld, pd] = [...data].sort((a, b) => b.time - a.time)
+          action = orderBlockCondition(
+            ld?.value as OrderBlockResult,
+            pd?.value as OrderBlockResult,
+            {
+              side: obSide,
+              level: obLevel,
+              condition: indicatorCondition,
+            },
+          )
+        } else if (type === IndicatorEnum.sqz) {
+          // squeeze state AND momentum; indicatorCondition is not read
+          const [ld, pd] = [...data].sort((a, b) => b.time - a.time)
+          action = squeezeCondition(
+            ld?.value as SqueezeResult,
+            pd?.value as SqueezeResult,
+            {
+              signal: sqzSignal,
+              momentum: sqzMomentum,
             },
           )
         } else if (type === IndicatorEnum.lw) {
@@ -1576,6 +1776,13 @@ class TIStrategy extends Strategy implements StrategyInterface {
           ) {
             last = lastData.value.ma
             prev = prevData.value.ma
+            if (trendFilter) {
+              // MA trend filter: the shared gate, ANDed with the condition
+              // below (see `if (trendFilter)` after the comparisons)
+              trendFilterAction = trendFilterCondition(lastData.value, {
+                trendFilterType,
+              })
+            }
             if (maCrossingValue === MAEnum.price) {
               value = lastData.value.price
               prevValue = prevData.value.price

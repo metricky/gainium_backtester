@@ -13,6 +13,11 @@ import type {
   LongWickResult,
   OTEResult,
   SessionLevelsResult,
+  KDJResult,
+  VWAPResult,
+  CandleResult,
+  OrderBlockResult,
+  SqueezeResult,
 } from '@gainium/indicators'
 
 export const DirName = `../../tmp-backtester`
@@ -59,6 +64,122 @@ export enum IndicatorEnum {
   session = 'SESSION',
   lw = 'LW',
   ote = 'OTE',
+  kdj = 'KDJ',
+  vwap = 'VWAP',
+  candle = 'CANDLE',
+  ob = 'OB',
+  sqz = 'SQZ',
+}
+
+/** Candle colour: which candle the colour is read from (the indicators package's CandleSourceEnum). */
+export enum CandleSourceEnum {
+  regular = 'regular',
+  heikinAshi = 'heikinAshi',
+}
+
+/** Candle colour: the colour required (the indicators package's CandleColorEnum). */
+export enum CandleColorEnum {
+  green = 'green',
+  red = 'red',
+}
+
+/**
+ * Candle colour: `streak` = while the last N candles are all that colour,
+ * `start` = only on the N-th candle of the run (the indicators package's
+ * CandleTriggerEnum).
+ */
+export enum CandleTriggerEnum {
+  streak = 'streak',
+  start = 'start',
+}
+
+/** Order Blocks: which block the close is compared with (the indicators package's OBSideEnum). */
+export enum OBSideEnum {
+  bullish = 'bullish',
+  bearish = 'bearish',
+}
+
+/** Order Blocks: the level of that block; middle = (top + bottom) / 2 (OBLevelEnum). */
+export enum OBLevelEnum {
+  top = 'top',
+  middle = 'middle',
+  bottom = 'bottom',
+}
+
+/** Squeeze Momentum: the squeeze state required (the indicators package's SqzSignalEnum). */
+export enum SqzSignalEnum {
+  fired = 'fired',
+  on = 'on',
+  off = 'off',
+  any = 'any',
+}
+
+/** Squeeze Momentum: the momentum requirement (the indicators package's SqzMomentumEnum). */
+export enum SqzMomentumEnum {
+  positive = 'positive',
+  negative = 'negative',
+  rising = 'rising',
+  falling = 'falling',
+  crossUp = 'crossUp',
+  crossDown = 'crossDown',
+  any = 'any',
+}
+
+/**
+ * Session Price levels: where the condition is evaluated — inside the
+ * session (missing = the behaviour before this setting), outside it, or both
+ * (the indicators package's SessionLevelsActiveEnum).
+ */
+export enum SessionLevelsActiveEnum {
+  session = 'session',
+  outside = 'outside',
+  always = 'always',
+}
+
+/**
+ * Price Change: how the candle's move is compared with pcValue (and pcValue2)
+ * — missing = gt, the behaviour before this setting (the indicators package's
+ * PCCompareEnum).
+ */
+export enum PCCompareEnum {
+  gt = 'gt',
+  lt = 'lt',
+  bw = 'bw',
+}
+
+/** VWAP: where the anchored VWAP restarts, in UTC (the indicators package's VWAPAnchorEnum). */
+export enum VWAPAnchorEnum {
+  day = 'day',
+  week = 'week',
+  month = 'month',
+}
+
+/** VWAP: the line the close is compared with (the indicators package's VWAPLineEnum). */
+export enum VWAPLineEnum {
+  vwap = 'vwap',
+  upper = 'upper',
+  lower = 'lower',
+}
+
+/** KDJ: a line a condition reads (the indicators package's KDJLineEnum). */
+export enum KDJLineEnum {
+  k = 'k',
+  d = 'd',
+  j = 'j',
+}
+
+/** KDJ: what the chosen line is compared with — another line, or the fixed level. */
+export enum KDJCompareToEnum {
+  k = 'k',
+  d = 'd',
+  j = 'j',
+  custom = 'custom',
+}
+
+/** ADX: what the condition reads — the ADX line (default) or +DI vs −DI. */
+export enum ADXModeEnum {
+  adx = 'adx',
+  dmi = 'dmi',
 }
 
 export enum SessionRuleEnum {
@@ -115,6 +236,7 @@ export enum MAEnum {
   vwma = 'vwma',
   hma = 'hma',
   rma = 'rma',
+  mcginley = 'mcginley',
 }
 
 export enum TradingviewAnalysisSignalEnum {
@@ -234,6 +356,8 @@ export type MAResult = {
   ma: number
   maType: string
   price: number
+  /** trend filter on only: MAR's trend code of the MA (see MATrendResult) */
+  trend?: number
 }
 
 export type Percentile = {
@@ -272,7 +396,27 @@ export enum RangeType {
 
 export type IndicatorConfigBackTesting =
   | { type: IndicatorEnum.lw; lwThreshold: number; lwMaxDuration: number }
+  | {
+      type: IndicatorEnum.kdj
+      kdjLength: number
+      kdjKSmooth: number
+      kdjDSmooth: number
+    }
+  | {
+      // the band multiplier is a condition setting, not part of the instance
+      type: IndicatorEnum.vwap
+      vwapAnchor: VWAPAnchorEnum
+    }
   | { type: IndicatorEnum.ote; oteLeftBars: number; oteMinLegSize: number }
+  | { type: IndicatorEnum.candle; source: CandleSourceEnum }
+  | { type: IndicatorEnum.ob; swingLength: number }
+  | {
+      type: IndicatorEnum.sqz
+      length: number
+      bbMult: number
+      kcLength: number
+      kcMult: number
+    }
   | {
       type: IndicatorEnum.session
       sessionRule: SessionRuleEnum.levels
@@ -354,6 +498,8 @@ export type IndicatorConfigBackTesting =
         | IndicatorEnum.atr
         | IndicatorEnum.adr
       interval: number
+      /** ADX only: DMI mode, the result also carries +DI / −DI */
+      dmi?: boolean
     } & Percentile &
       Smoothing)
   | ({
@@ -372,11 +518,11 @@ export type IndicatorConfigBackTesting =
       maSource?: MAEnum
       maSignal?: MAEnum
     } & Percentile)
-  | {
+  | ({
       type: IndicatorEnum.ma
       maType: MAEnum
       interval: number
-    }
+    } & TrendFilter)
   | {
       type: IndicatorEnum.stoch
       length: number
@@ -437,6 +583,9 @@ type PercentileResult = {
   percentile?: number
   value: number
   trend?: number
+  /** ADX in DMI mode only: +DI / −DI */
+  pdi?: number
+  mdi?: number
 }
 
 export type IndicatorHistory = { time: number } & (
@@ -501,6 +650,11 @@ export type IndicatorHistory = { time: number } & (
   | { type: IndicatorEnum.dc; value: DCResult }
   | { type: IndicatorEnum.lw; value: LongWickResult }
   | { type: IndicatorEnum.ote; value: OTEResult }
+  | { type: IndicatorEnum.kdj; value: KDJResult }
+  | { type: IndicatorEnum.vwap; value: VWAPResult }
+  | { type: IndicatorEnum.candle; value: CandleResult }
+  | { type: IndicatorEnum.ob; value: OrderBlockResult }
+  | { type: IndicatorEnum.sqz; value: SqueezeResult }
   /** in / out: the clock filter's status; levels: the SessionLevels result */
   | { type: IndicatorEnum.session; value: boolean | SessionLevelsResult }
 )
@@ -613,6 +767,13 @@ export type SettingsIndicators = {
   pcDown?: string
   pcCondition?: PCConditionEnum
   pcValue?: string
+  /**
+   * Price Change: greater than (missing = as before) / lower than / between
+   * |pcValue| (and |pcValue2| for bw).
+   */
+  pcCompare?: PCCompareEnum
+  /** Price Change: the second bound for bw, same sign as pcValue. */
+  pcValue2?: string
   ppHighLeft?: number
   ppHighRight?: number
   ppLowLeft?: number
@@ -657,6 +818,71 @@ export type SettingsIndicators = {
   /** OTE Levels: retracement level price is compared with (0 = leg end, 1 = origin). */
   oteLevel?: string
   oteLeg?: OTELegEnum
+  /** VWAP: anchor, missing = day. */
+  vwapAnchor?: VWAPAnchorEnum
+  /** VWAP: line the close is compared with, missing = vwap. */
+  vwapLine?: VWAPLineEnum
+  /** VWAP: band width in standard deviations, missing = 1 (condition only). */
+  vwapBandMultiplier?: number
+  /**
+   * ADX: missing / 'adx' = the ADX line as before; 'dmi' = indicatorCondition
+   * reads +DI against −DI and indicatorValue is ignored.
+   */
+  adxMode?: ADXModeEnum
+  /** KDJ: RSV window, missing = 9. */
+  kdjLength?: number
+  /** KDJ: K smoothing, missing = 3. */
+  kdjKSmooth?: number
+  /** KDJ: D smoothing, missing = 3. */
+  kdjDSmooth?: number
+  /** KDJ: line the condition reads, missing = k. */
+  kdjLine?: KDJLineEnum
+  /**
+   * KDJ: what that line is compared with, missing = d; 'custom' = the fixed
+   * level indicatorValue. The zone filter is stochRange / stochUpper /
+   * stochLower, read as the Stochastic condition reads them.
+   */
+  kdjCompareTo?: KDJCompareToEnum
+  /** Candle colour: candle the colour is read from, missing = heikinAshi. */
+  candleSource?: CandleSourceEnum
+  /** Candle colour: colour required, missing = green. */
+  candleColor?: CandleColorEnum
+  /** Candle colour: N candles in a row (1..50), missing = 1. */
+  candleCount?: number
+  /** Candle colour: streak (while) or start (the N-th candle only), missing = streak. */
+  candleTrigger?: CandleTriggerEnum
+  /** Order Blocks: pivot bars on each side of a swing (2..50), missing = 5. */
+  obSwingLength?: number
+  /** Order Blocks: block the close is compared with, missing = bullish. */
+  obSide?: OBSideEnum
+  /** Order Blocks: level of that block, missing = top. */
+  obLevel?: OBLevelEnum
+  /** Squeeze Momentum: BB length, missing = 20. */
+  sqzLength?: number
+  /** Squeeze Momentum: BB multiplier (decimals), missing = 2. */
+  sqzBBMult?: number
+  /** Squeeze Momentum: KC length (also the momentum length), missing = 20. */
+  sqzKCLength?: number
+  /** Squeeze Momentum: KC multiplier (decimals), missing = 1.5. */
+  sqzKCMult?: number
+  /** Squeeze Momentum: squeeze state required, missing = fired. */
+  sqzSignal?: SqzSignalEnum
+  /** Squeeze Momentum: momentum requirement, missing = positive. */
+  sqzMomentum?: SqzMomentumEnum
+  /** Divergence: pivot bars to the left (1..50); missing = 3, as before. */
+  divPivotLeft?: number
+  /** Divergence: pivot bars to the right (1..50); missing = 1, as before. */
+  divPivotRight?: number
+  /** Divergence: fewest bars between pivots (1..500); missing = 1, as before. */
+  divRangeLower?: number
+  /** Divergence: most bars between pivots (2..500); missing = 60, as before. */
+  divRangeUpper?: number
+  /**
+   * Session Price levels: where the condition is evaluated — missing /
+   * 'session' only inside the session (as before), 'outside' only outside it,
+   * 'always' on every candle.
+   */
+  sessionLevelsActive?: SessionLevelsActiveEnum
 }
 
 export enum LWConditionEnum {
@@ -1531,6 +1757,12 @@ export type PreparedDeal = {
   }
   /** 1.12.0 — single position: entries the position held, counting the base order */
   positionEntries?: number
+  /** 1.22.0 — open deals only: P&L if closed at the last price; perc is of the deal's usage */
+  unrealized?: {
+    total: number
+    totalUsd: number
+    perc: number
+  }
 }
 
 type Balance = {

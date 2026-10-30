@@ -5,6 +5,177 @@ All notable changes to the Gainium Backtester library will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.27.1] - 2026-10-30
+
+### Fixed
+
+- Grid sizing with profit and order size in quote: each sell level is reserved at the buy price one level below it (the coin it carries), plus fee, so the start-up spend fits the budget instead of exceeding it by one grid step per sell level.
+
+## [1.27.0] - 2026-10-29
+
+### Changed
+
+- **`@gainium/indicators` 1.14.0.** Session Price levels with
+  `sessionLevelsActive` `outside` / `always`: a crossing of the price with a
+  previous-session level now also fires on the first candle after the session
+  (e.g. a Monday range broken on Tuesday 00:00 opens its deal on Tuesday
+  01:00); `session` / missing backtests exactly as before. Squeeze Momentum:
+  a missing `sqzBBMult` is now 1.5 (was 2), matching the chart TradingView
+  displays; a stored `sqzBBMult` is unchanged.
+
+## [1.26.0] - 2026-10-29
+
+### Added
+
+- **Price Change range.** `pcCompare` (`PCCompareEnum` `gt` | `lt` | `bw`)
+  and `pcValue2` on Price Change: the latest candle's move (open→high for a
+  positive `pcValue`, open→low otherwise) greater than / lower than |pcValue|,
+  or strictly between |pcValue| and |pcValue2| (same sign, order-free),
+  through the indicators package's `priceChangeCondition`. A missing / null
+  `pcCompare` is `gt` and backtests exactly as before (golden
+  `test/fixtures/indicator-modes-off-1.26/`, generated from 1.25.0). The PC
+  instance config (`pcUp` / `pcDown`) is unchanged.
+
+### Changed
+
+- `@gainium/indicators` → 1.13.0.
+
+## [1.25.0] - 2026-10-29
+
+### Added
+
+- **Candle colour (`IndicatorEnum.candle = 'CANDLE'`).** The colour of the
+  regular candle or its Heikin Ashi transform (`candleSource`, default
+  `heikinAshi`), N candles in a row (`candleColor` green / red, default green;
+  `candleCount`, default 1; `candleTrigger` `streak` while the run lasts, or
+  `start` on its N-th candle only), through the indicators package's
+  `candleCondition`. A doji breaks every run and never fires. Warm-up = the
+  package's `CANDLE_WARMUP` (81 candles).
+- **Order Blocks (`IndicatorEnum.ob = 'OB'`).** The latest unmitigated
+  bullish / bearish order block (`obSwingLength` pivot bars each side,
+  default 5), fed each candle's open time as the block id. The close against
+  a level of one side's block (`obSide` bullish / bearish, `obLevel` top /
+  middle / bottom; `indicatorCondition` `cu` / `cd` / `gt` / `lt`) through
+  the package's `orderBlockCondition`; a crossing needs the same block on
+  both bars. Warm-up = the package's `OB_WARMUP` (1000 candles).
+- **Squeeze Momentum (`IndicatorEnum.sqz = 'SQZ'`).** `sqzLength` /
+  `sqzBBMult` / `sqzKCLength` / `sqzKCMult` (default 20 / 2 / 20 / 1.5,
+  multipliers in decimals); the squeeze state (`sqzSignal` fired / on / off
+  / any) AND the momentum (`sqzMomentum` positive / negative / rising /
+  falling / crossUp / crossDown / any) through the package's
+  `squeezeCondition`. Warm-up = the package's `squeezeWarmup`
+  (2 × max(length, kcLength)).
+- **Divergence pivots.** `divPivotLeft`, `divPivotRight`, `divRangeLower`,
+  `divRangeUpper` reach the Divergence indicator's pivot and range settings.
+  Missing (or null / empty), the indicator is built exactly as before
+  (3 / 1 / 1 / 60).
+- **Session Price levels outside the session.** `sessionLevelsActive`
+  (`session` / `outside` / `always`) is passed to the package's
+  `sessionLevelsCondition`: with `outside` or `always` the condition is also
+  evaluated on candles outside the session, against the last completed
+  session (e.g. a Monday range traded on the other days). Missing = only
+  inside the session, as before.
+
+### Changed
+
+- `@gainium/indicators` 1.11.0 → 1.12.0.
+- Divergence without the pivot fields, Session Price levels without
+  `sessionLevelsActive`, and OBFVG / Bollinger Bands / SuperTrend backtest
+  exactly as in 1.24.0 (pinned by golden results generated from 1.24.0).
+  Decimal Bollinger multipliers (`bbwMult`) and SuperTrend `factor` reach
+  the math unrounded (2.5 backtests differently from both 2 and 3).
+
+## [1.24.0] - 2026-10-29
+
+### Added
+
+- **VWAP (`IndicatorEnum.vwap = 'VWAP'`).** The anchored VWAP of the
+  indicators package, restarting every day (default), Monday or 1st of the
+  month in UTC (`vwapAnchor`), fed each candle's open time and volume. The
+  condition (`indicatorCondition` `cu` / `cd` / `gt` / `lt`) compares the
+  close with the VWAP or a standard-deviation band (`vwapLine`
+  `vwap` / `upper` / `lower`, `vwapBandMultiplier`, default 1) through the
+  package's `vwapCondition`; a crossing counts only within one anchor period.
+  The band multiplier is a condition setting only. Warm-up = the package's
+  per-anchor window (day 1441, week 2017, month 2977 candles).
+- **KDJ (`IndicatorEnum.kdj = 'KDJ'`).** `kdjLength` / `kdjKSmooth` /
+  `kdjDSmooth` (default 9 / 3 / 3). The condition reads a line (`kdjLine`
+  K / D / J, default K) against another line or a fixed level
+  (`kdjCompareTo`, default D; `custom` = `indicatorValue`), with Stochastic's
+  zone filter (`stochRange`, `stochUpper`, `stochLower`, read as Stochastic
+  reads them), through the package's `kdjCondition`. Warm-up = the package's
+  (63 candles for 9 / 3 / 3).
+- **DMI mode on ADX (`adxMode: 'dmi'`).** The ADX is built with its +DI / −DI
+  lines and `indicatorCondition` reads +DI against −DI (`cu` +DI crosses above
+  −DI, `cd` below, `gt` / `lt` above / below) through the package's
+  `dmiCondition`; `indicatorValue` is not read. Smoothing and percentile do not
+  affect the DI lines.
+- **Trend filter on the Moving Average.** MAR's `trendFilter`,
+  `trendFilterLookback`, `trendFilterType`, `trendFilterValue` now work on a
+  Moving Average of any type: the MA is built as the package's
+  `MATrendFilter`, its own condition is evaluated on the plain MA value exactly
+  as before, and ANDed with the package's `trendFilterCondition`. Warm-up adds
+  the lookback.
+
+### Changed
+
+- `@gainium/indicators` 1.10.0 → 1.11.0.
+- An MA entry stored with `trendFilter: true` used to never fire (no trend was
+  ever computed for it); it now applies the filter. Without `trendFilter`, and
+  an ADX without `adxMode: 'dmi'`, backtest exactly as before (pinned by golden
+  results from 1.23.0).
+
+## [1.23.0] - 2026-10-29
+
+### Added
+
+- **McGinley Dynamic as a Moving Average type (`MAEnum.mcginley`).** A
+  Moving Average condition with `maType: mcginley` builds the indicators
+  package's `McGinley` line, with the same warm-up as EMA, and trades on it
+  like any other MA type: against the close or against a second MA. MA Ratio
+  legs accept it too.
+
+### Changed
+
+- `@gainium/indicators` 1.9.0 → 1.10.0, which also brings 1.9.1: MA Ratio
+  legs of type VWMA now work when the type arrives in lower case, and VWMA
+  gives its first value on its length-th candle.
+
+## [1.22.2] - 2026-10-27
+
+### Fixed
+
+- **A hedge leg traded differently from the same DCA bot backtested on its
+  own.** The hedge backtest cut every leg's candles to the testing period, so
+  indicators on a higher timeframe started without their history and could
+  not open deals until they had warmed up inside the period. It also joined
+  each pair's candles one pair after another instead of in time order, so a
+  leg with more pairs than open-deal slots let every pair trade as if the
+  others had no deals. Each leg now gets the candles a standalone DCA
+  backtest loads (the indicator warm-up before the period, in time order
+  across pairs), and trading still starts at the period start.
+
+## [1.22.1] - 2026-10-26
+
+### Fixed
+
+- **Unrealized P&L read 0 when the price list used other symbol keys.** Open
+  deals are valued at the last candle, but the stat skipped any deal whose
+  pair was missing from the host's price list, and some venues key that list
+  differently (`BTC-USDT` for `BTCUSDT`). The price list is now only a
+  fallback for a pair with no candle.
+
+## [1.22.0] - 2026-10-26
+
+### Added
+
+- **Per-deal unrealized P&L on open deals.** Each open DCA deal in the result
+  now carries `unrealized` (`total`, `totalUsd`, `perc`): what closing it at
+  the last price would book, with `perc` relative to that deal's usage. The
+  per-deal values sum to `financial.unrealizedPnLUsd`, which previously was
+  the only place the figure existed, so a result with several open deals
+  could not show it per deal.
+
 ## [1.21.2] - 2026-10-25
 
 ### Fixed

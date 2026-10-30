@@ -14,6 +14,7 @@ import {
   DEMA,
   TEMA,
   RMA,
+  McGinley,
   StochasticOscillator,
   StochasticRSI,
   SupportResistance,
@@ -44,6 +45,17 @@ import {
   LongWick,
   OTELevels,
   SessionLevels,
+  KDJ,
+  VWAP,
+  VWAP_WARMUP,
+  resolveVWAPAnchor,
+  MATrendFilter,
+  Candle,
+  CANDLE_WARMUP,
+  OrderBlocks,
+  OB_WARMUP,
+  Squeeze,
+  squeezeWarmup,
   SmoothedIndicator,
   getSmoothingWarmup,
   isSmoothableIndicator,
@@ -76,6 +88,7 @@ export default class InternalIndicator {
     | DEMA
     | TEMA
     | RMA
+    | McGinley
     | StochasticOscillator
     | StochasticRSI
     | SupportResistance
@@ -105,6 +118,12 @@ export default class InternalIndicator {
     | LongWick
     | OTELevels
     | SessionLevels
+    | KDJ
+    | VWAP
+    | MATrendFilter
+    | Candle
+    | OrderBlocks
+    | Squeeze
     | SmoothedIndicator
   private data: IndicatorHistory[] = []
 
@@ -360,6 +379,8 @@ export default class InternalIndicator {
         indicatorConfig.percentile,
         indicatorConfig.percentileLookback,
         indicatorConfig.percentilePercentage,
+        // DMI mode adds +DI / −DI to the result; the ADX line is unchanged
+        indicatorConfig.dmi === true,
       )
       this.length =
         indicatorConfig.interval * 2 +
@@ -527,6 +548,27 @@ export default class InternalIndicator {
         this.indicator = new RMA(indicatorConfig.interval)
         this.length = indicatorConfig.interval + add
       }
+      if (indicatorConfig.maType === MAEnum.mcginley) {
+        // recursive like EMA, so the same stabilisation buffer
+        this.indicator = new McGinley(indicatorConfig.interval)
+        this.length = indicatorConfig.interval + 300
+      }
+      // Trend filter: the MA against itself `trendFilterLookback` bars back.
+      // The wrapper reports the plain MA bit for bit as `value`; without the
+      // filter the plain MA and its warm-up stay exactly as they were.
+      if (indicatorConfig.trendFilter && this.indicator) {
+        this.indicator = new MATrendFilter(
+          this.indicator as ConstructorParameters<typeof MATrendFilter>[0],
+          indicatorConfig.trendFilterLookback,
+          indicatorConfig.trendFilterValue,
+          indicatorConfig.trendFilterType,
+        )
+        // as the indicators package's warm-up for the filter
+        this.length += Math.max(
+          0,
+          Math.floor(+(indicatorConfig.trendFilterLookback ?? 0)) || 0,
+        )
+      }
     }
     if (indicatorConfig.type === IndicatorEnum.tv) {
       this.indicator = new TVTA(
@@ -605,6 +647,45 @@ export default class InternalIndicator {
       })
       this.length = 1500
     }
+    if (indicatorConfig.type === IndicatorEnum.kdj) {
+      const kdj = new KDJ(
+        indicatorConfig.kdjLength,
+        indicatorConfig.kdjKSmooth,
+        indicatorConfig.kdjDSmooth,
+      )
+      this.indicator = kdj
+      // the indicators package's warm-up: n − 1 + kdjSettleBars(k, d)
+      this.length = kdj.warmup + add
+    }
+    if (indicatorConfig.type === IndicatorEnum.vwap) {
+      // the band multiplier is applied by vwapCondition, not by the instance
+      this.indicator = new VWAP(indicatorConfig.vwapAnchor)
+      // the indicators package's warm-up per anchor: one whole period plus a
+      // candle on the smallest interval the anchor is normally used with
+      this.length = VWAP_WARMUP[resolveVWAPAnchor(indicatorConfig.vwapAnchor)]
+    }
+    if (indicatorConfig.type === IndicatorEnum.candle) {
+      this.indicator = new Candle(indicatorConfig.source)
+      // the indicators package's warm-up: the Heikin Ashi settle (30) plus
+      // 51 counted candles, so a streak of up to 50 is never counted short
+      this.length = CANDLE_WARMUP
+    }
+    if (indicatorConfig.type === IndicatorEnum.ob) {
+      this.indicator = new OrderBlocks(indicatorConfig.swingLength)
+      // the indicators package's warm-up (the 500-bar search window + swings)
+      this.length = OB_WARMUP
+    }
+    if (indicatorConfig.type === IndicatorEnum.sqz) {
+      const sqz = new Squeeze(
+        indicatorConfig.length,
+        indicatorConfig.bbMult,
+        indicatorConfig.kcLength,
+        indicatorConfig.kcMult,
+      )
+      this.indicator = sqz
+      // the indicators package's warm-up: 2 × max(length, kcLength)
+      this.length = squeezeWarmup(sqz.length, sqz.kcLength)
+    }
     if (smoothingConfig && this.indicator) {
       this.indicator = new SmoothedIndicator(
         this.indicator as ConstructorParameters<typeof SmoothedIndicator>[0],
@@ -648,6 +729,7 @@ export default class InternalIndicator {
         kind instanceof DEMA ||
         kind instanceof TEMA ||
         kind instanceof RMA ||
+        kind instanceof McGinley ||
         kind instanceof SMA ||
         kind instanceof WMA ||
         kind instanceof HMA)
@@ -669,7 +751,9 @@ export default class InternalIndicator {
         kind instanceof ATR ||
         kind instanceof ADR ||
         kind instanceof PriorPivot ||
-        kind instanceof ATH)
+        kind instanceof ATH ||
+        kind instanceof KDJ ||
+        kind instanceof Squeeze)
     ) {
       target.next({
         high: +value.h,
@@ -690,7 +774,8 @@ export default class InternalIndicator {
         kind instanceof BBPB ||
         kind instanceof BollingerBands ||
         kind instanceof DIV ||
-        kind instanceof PC)
+        kind instanceof PC ||
+        kind instanceof MATrendFilter)
     ) {
       target.next({
         high: +value.h,
@@ -707,7 +792,8 @@ export default class InternalIndicator {
         kind instanceof DonchianChannels ||
         kind instanceof OBFVG ||
         kind instanceof LongWick ||
-        kind instanceof OTELevels)
+        kind instanceof OTELevels ||
+        kind instanceof Candle)
     ) {
       target.next({
         high: +value.h,
@@ -716,13 +802,28 @@ export default class InternalIndicator {
         open: +value.o,
       })
     }
-    // grouped into sessions by the candle's open time
-    if (this.indicator && kind instanceof SessionLevels) {
+    // grouped into sessions by the candle's open time; Order Blocks take it
+    // as the block id (the indicators package's feedCandle passes `t` too)
+    if (
+      this.indicator &&
+      (kind instanceof SessionLevels || kind instanceof OrderBlocks)
+    ) {
       target.next({
         high: +value.h,
         low: +value.l,
         close: +value.c,
         open: +value.o,
+        time,
+      })
+    }
+    // anchored to the period that contains the candle's open time
+    if (this.indicator && kind instanceof VWAP) {
+      target.next({
+        high: +value.h,
+        low: +value.l,
+        close: +value.c,
+        open: +value.o,
+        volume: +value.v,
         time,
       })
     }
@@ -753,11 +854,18 @@ export default class InternalIndicator {
                       result,
                       price: value.c,
                     }
-                : {
-                    ma: result as unknown as number,
-                    price: value.c,
-                    maType: this.indicatorName,
-                  },
+                : kind instanceof MATrendFilter
+                  ? {
+                      ma: (result as unknown as { value: number }).value,
+                      price: value.c,
+                      maType: this.indicatorName,
+                      trend: (result as unknown as { trend?: number }).trend,
+                    }
+                  : {
+                      ma: result as unknown as number,
+                      price: value.c,
+                      maType: this.indicatorName,
+                    },
           // eslint-disable-next-line @typescript-eslint/ban-ts-comment
           // @ts-ignore
           type: this.type,
