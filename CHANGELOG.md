@@ -5,6 +5,56 @@ All notable changes to the Gainium Backtester library will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.29.2] - 2026-11-11
+
+### Changed
+
+- A DCA / combo backtest run from candles in memory with indicators on a higher interval no longer copies and filters that interval's candles of every pair at each step; they are indexed per pair once. Results are unchanged, multi-pair runs with higher-interval indicators are noticeably faster
+- A DCA / combo backtest with indicators no longer rebuilds its whole indicator list every time one indicator produces a value; the entry is updated in place. Results are unchanged
+- The per-candle pass that makes each indicator's pending status current no longer rebuilds the indicator list or allocates callbacks per indicator. Results are unchanged
+
+## [1.29.1] - 2026-11-11
+
+### Changed
+
+- A DCA / combo backtest that reads its candles from the working file no longer waits on a timer after every candle; it yields to the host once per 1,000 candles instead. Results are unchanged, long runs finish much sooner
+- Candles for a file-backed backtest are written to the working file in chunks of 1,000 instead of one write per candle. The file's contents are unchanged
+
+## [1.29.0] - 2026-11-08
+
+### Added
+
+- `dealStats` on DCA and combo results: a fixed-size summary of the closed deals (count, winners, mean and spread of the deal return %, quantiles, a 20-bin histogram, and deal durations). Its size does not grow with the number of deals, so it can be kept with a saved backtest when the deal list cannot. `dealStatsOf`, `returnStatsOf` and `compareReturnStats` (the strategy-vs-random test) are exported from `dist/helper/dealStats`.
+
+## [1.28.2] - 2026-11-06
+
+### Fixed
+
+- Move stop loss: the trigger is now reached as soon as the price touches it inside a candle, including on a wick, the same as live bots. Before, the trigger was measured at the candle's opposite extreme (the low for a long, the high for a short). A candle that wicked through the trigger, or hit the first take profit, without closing beyond it left the stop loss in place.
+
+## [1.28.1] - 2026-11-04
+
+### Fixed
+
+- Hedge backtests with the shared take profit or stop loss: each leg's candles are now processed in time order. The legs were merged by position instead of by time, so legs on different timeframes, or with indicators that need a different amount of history, were replayed out of order. Deals could then end before they started, or fill more safety orders than the maximum.
+
+## [1.28.0] - 2026-11-01
+
+### Changed
+
+- Headline max drawdown and max run-up % are now a percentage of the bot's whole budget, the same fixed capital as the headline net profit % and the periodic stats, instead of a percentage of the running peak. Profits banked earlier no longer shrink a later drawdown, and no month or year can show a deeper drawdown or a larger run-up than the headline. The equity drawdown % follows the same rule.
+
+### Fixed
+
+- Multi-pair backtests: the equity curve, each deal's equity and the reported initial balance started from one pair's budget instead of the whole budget, so the equity could dip below zero and the drawdown and run-up % could exceed 100% several times over.
+- Periodic drawdown / runup walked a period's deals in start order rather than close order; deals that close on the same bar now count as one balance step.
+
+## [1.27.2] - 2026-11-01
+
+### Fixed
+
+- Periodic stats (monthly / yearly net result, drawdown and runup) are now a percentage of the bot's whole budget, the same capital as the headline net profit %, on a fixed base, so the periods add up to the headline. They were measured against one pair's budget and compounded period over period, so a multi-pair backtest showed each period several times too large.
+
 ## [1.27.1] - 2026-10-30
 
 ### Fixed

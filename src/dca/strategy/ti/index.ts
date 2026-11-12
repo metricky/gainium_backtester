@@ -207,9 +207,23 @@ class TIStrategy extends Strategy implements StrategyInterface {
   private lowestData: DataType[] = []
   private firstBar: Map<string, number> = new Map()
   private nextBarTime: Map<string, number> = new Map()
+  private higherBars: WeakMap<
+    Map<string, FullBar>,
+    {
+      size: number
+      bySymbol: Map<string, { bars: FullBar[]; ordered: boolean }>
+    }
+  > = new WeakMap()
   private nextAction = false
   private indicatorGroupsToUse: SettingsIndicatorGroup[] = []
   private hasSessionInd = false
+  /**
+   * Where each indicator id sits in `Strategy.indicators`. Entries are only
+   * ever replaced in place by one with the same id, so the positions hold
+   * for the whole run; they are still checked on every use.
+   */
+  private indicatorPositions: Map<string, number[]> = new Map()
+  private indicatorPositionsSize = -1
   constructor(input: StrategyInput) {
     /* input.settings.indicators = input.settings.indicators.filter(
       (i) => i.indicatorAction !== IndicatorAction.stopBot,
@@ -868,19 +882,37 @@ class TIStrategy extends Strategy implements StrategyInterface {
   }
 
   private checkStatuses(time: number) {
-    Strategy.indicators = Strategy.indicators.map((i) => {
-      const findStatus = i.statuses.find(
-        (s) => time >= s.statusSince && time < s.statusTo,
-      )
+    // the entries are updated where they are: the list comes out with the
+    // same entries in the same places, so it is not rebuilt. Each entry
+    // still gets a new `statuses` array, as copies of an entry share theirs.
+    for (const i of Strategy.indicators) {
+      const pending = i.statuses
+      let findStatus: Status | undefined
+      for (const s of pending) {
+        if (time >= s.statusSince && time < s.statusTo) {
+          findStatus = s
+          break
+        }
+      }
+      const kept: Status[] = []
       if (findStatus) {
-        i.statuses = i.statuses.filter(
-          (s) =>
+        for (const s of pending) {
+          if (
             s.statusSince !== findStatus.statusSince &&
-            s.statusTo !== findStatus.statusTo,
-        )
+            s.statusTo !== findStatus.statusTo
+          ) {
+            kept.push(s)
+          }
+        }
+        i.statuses = kept
         i.status = findStatus
       } else {
-        i.statuses = i.statuses.filter((s) => s.statusTo > time)
+        for (const s of pending) {
+          if (s.statusTo > time) {
+            kept.push(s)
+          }
+        }
+        i.statuses = kept
         if (i.status.statusTo < time) {
           i.status = {
             status: false,
@@ -889,9 +921,7 @@ class TIStrategy extends Strategy implements StrategyInterface {
           }
         }
       }
-
-      return i
-    })
+    }
   }
 
   public processTrade(
@@ -946,6 +976,35 @@ class TIStrategy extends Strategy implements StrategyInterface {
       time: trade.timestamp,
       symbol: trade.symbol,
     })
+  }
+
+  /**
+   * One pair's candles of a higher interval, in the order they were loaded,
+   * and whether that order is by time. Indexed once per loaded data set.
+   */
+  private higherBarsOf(
+    data: Map<string, FullBar>,
+    symbol: string,
+  ): { bars: FullBar[]; ordered: boolean } | undefined {
+    let index = this.higherBars.get(data)
+    if (!index || index.size !== data.size) {
+      const bySymbol: Map<string, { bars: FullBar[]; ordered: boolean }> =
+        new Map()
+      for (const b of data.values()) {
+        const entry = bySymbol.get(b.symbol)
+        if (!entry) {
+          bySymbol.set(b.symbol, { bars: [b], ordered: true })
+          continue
+        }
+        if (!(b.time > entry.bars[entry.bars.length - 1].time)) {
+          entry.ordered = false
+        }
+        entry.bars.push(b)
+      }
+      index = { size: data.size, bySymbol }
+      this.higherBars.set(data, index)
+    }
+    return index.bySymbol.get(symbol)
   }
 
   public async processBar(
@@ -1022,25 +1081,48 @@ class TIStrategy extends Strategy implements StrategyInterface {
         }
         const _data = Strategy.dataMap.get(i.interval)
         if (_data) {
-          const data = Array.from(_data.values())
+          // this pair's candles of the interval, in the order they were
+          // loaded; the candles of every pair used to be copied and filtered
+          // here at each step
+          const own = this.higherBarsOf(_data, bar.symbol)
+          const data = own?.bars ?? []
           let bars: FullBar[] = []
-          if ((this.firstBar.get(bar.symbol) ?? 0) < restIndicators.length) {
+          const withHistory =
+            (this.firstBar.get(bar.symbol) ?? 0) < restIndicators.length
+          if (withHistory) {
             this.firstBar.set(
               bar.symbol,
               (this.firstBar.get(bar.symbol) ?? 0) + 1,
             )
-            bars = data.filter(
-              (b) => b.time < range[0] && b.symbol === bar.symbol,
-            )
           }
-
-          for (const d of data.filter(
-            (b) =>
-              b.time >= range[0] &&
-              b.time <= range[1] &&
-              b.symbol === bar.symbol,
-          )) {
-            bars.push(d)
+          if (own?.ordered) {
+            // in time order: the first candle at or after the range start
+            // splits history from the range
+            let lo = 0
+            let hi = data.length
+            while (lo < hi) {
+              const mid = (lo + hi) >>> 1
+              if (data[mid].time < range[0]) {
+                lo = mid + 1
+              } else {
+                hi = mid
+              }
+            }
+            if (withHistory) {
+              bars = data.slice(0, lo)
+            }
+            for (; lo < data.length && data[lo].time <= range[1]; lo++) {
+              bars.push(data[lo])
+            }
+          } else {
+            if (withHistory) {
+              bars = data.filter((b) => b.time < range[0])
+            }
+            for (const d of data) {
+              if (d.time >= range[0] && d.time <= range[1]) {
+                bars.push(d)
+              }
+            }
           }
 
           hasRest = bars.length > 0
@@ -1088,12 +1170,44 @@ class TIStrategy extends Strategy implements StrategyInterface {
     })
   }
 
+  private positionsOf(id: string): number[] {
+    const list = Strategy.indicators
+    let positions = this.indicatorPositions.get(id)
+    let valid = !!positions && list.length === this.indicatorPositionsSize
+    if (positions && valid) {
+      for (const p of positions) {
+        if (list[p].id !== id) {
+          valid = false
+          break
+        }
+      }
+    }
+    if (!valid) {
+      this.indicatorPositions = new Map()
+      this.indicatorPositionsSize = list.length
+      for (let p = 0; p < list.length; p++) {
+        const at = this.indicatorPositions.get(list[p].id)
+        if (at) {
+          at.push(p)
+        } else {
+          this.indicatorPositions.set(list[p].id, [p])
+        }
+      }
+      positions = this.indicatorPositions.get(id)
+    }
+    return positions ?? []
+  }
+
   private updateIndicatorData(i: Indicator) {
     return (d: IndicatorHistory[]) => {
       i.data = d
-      Strategy.indicators = [...Strategy.indicators].map((ii) =>
-        ii.id === i.id ? i : ii,
-      )
+      // every entry with this id becomes `i` (it normally is `i` already);
+      // nothing keeps the list itself, so it is updated in place rather than
+      // rebuilt on every value
+      const list = Strategy.indicators
+      for (const p of this.positionsOf(i.id)) {
+        list[p] = i
+      }
     }
   }
 
