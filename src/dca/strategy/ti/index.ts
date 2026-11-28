@@ -1,3 +1,8 @@
+import {
+  dcaLevelTriggered,
+  startDcaLevelGroups,
+  startDcaLevels,
+} from './levels'
 import { combineIndicatorGroups } from './groupLogic'
 import { Strategy, StrategyInterface } from '../main'
 import InternalIndicator from './indicatorLoader'
@@ -88,6 +93,8 @@ import {
   SqueezeResult,
   squeezeCondition,
   resolveSqueezeSettings,
+  OBVResult,
+  obvCondition,
 } from '@gainium/indicators'
 
 type Status = {
@@ -168,6 +175,21 @@ const withIndicatorModes = (
       kdjKSmooth: +(i.kdjKSmooth || 3),
       kdjDSmooth: +(i.kdjDSmooth || 3),
     }
+  }
+  // OBV / CMF / CHOP: the stored settings, resolved by the loader as the
+  // indicators package's factory resolves them
+  if (i.type === IndicatorEnum.obv) {
+    return {
+      type: IndicatorEnum.obv,
+      obvMaType: i.obvMaType,
+      obvMaLength: i.obvMaLength,
+    }
+  }
+  if (i.type === IndicatorEnum.cmf) {
+    return { type: IndicatorEnum.cmf, cmfLength: i.cmfLength }
+  }
+  if (i.type === IndicatorEnum.chop) {
+    return { type: IndicatorEnum.chop, chopLength: i.chopLength }
   }
   if (i.type === IndicatorEnum.vwap) {
     return {
@@ -1554,6 +1576,17 @@ class TIStrategy extends Strategy implements StrategyInterface {
               stochLower,
             },
           )
+        } else if (type === IndicatorEnum.obv) {
+          // OBV against its own average (never a level); indicatorValue is
+          // not read
+          const [ld, pd] = [...data].sort((a, b) => b.time - a.time)
+          action = obvCondition(
+            ld?.value as OBVResult,
+            pd?.value as OBVResult,
+            {
+              condition: indicatorCondition,
+            },
+          )
         } else if (type === IndicatorEnum.adx && adxMode === ADXModeEnum.dmi) {
           // DMI mode: +DI against −DI; indicatorValue is not read
           const [ld, pd] = [...data].sort((a, b) => b.time - a.time)
@@ -1826,6 +1859,22 @@ class TIStrategy extends Strategy implements StrategyInterface {
                   lastData.value.trend === 2) ||
                 (trendFilterType === TrendFilterOperatorEnum.between &&
                   lastData.value.trend === 3)
+            }
+          }
+          if (
+            (lastData.type === IndicatorEnum.cmf &&
+              prevData.type === IndicatorEnum.cmf) ||
+            (lastData.type === IndicatorEnum.chop &&
+              prevData.type === IndicatorEnum.chop)
+          ) {
+            // MFI's comparison of the line with indicatorValue; no
+            // percentile, smoothing or trend filter on these two
+            last = lastData.value?.value
+            prev = prevData.value?.value
+            if (!Number.isFinite(last) || !Number.isFinite(prev)) {
+              // settings the indicators package refuses build no indicator
+              skipAction = true
+              action = false
             }
           }
           if (
@@ -2684,25 +2733,46 @@ class TIStrategy extends Strategy implements StrategyInterface {
         startDcaStatus.length &&
         this.settings.dcaCondition === DCAConditionEnum.indicators
       ) {
-        for (const i of startDcaStatus) {
-          Strategy.indicators = Strategy.indicators.map((is) => {
-            if (i.id === is.id) {
-              return {
-                ...i,
-                status: {
-                  ...i.status,
-                  status: i.status.statusTo
-                    ? i.status.statusTo >
-                      timeIntervalMap[i.interval] + nextBar.time
-                      ? i.status.status
-                      : false
-                    : false,
-                },
+        // Spec 244: a level fires when its conditions hold — its own
+        // `startDca` groups, or, for a level without groups, its single
+        // indicator. Mirrors the live engine (main-app-sh dcaHelper
+        // checkIndicatorStatus).
+        const symbol = nextBar.symbol
+        const activeIds = new Set(startDcaStatus.map((i) => i.id))
+        const loadedIds = new Set(startDca.map((i) => i.id))
+        const fired = startDcaLevels(this.settings.indicators)
+          .map((level, index) => ({ level, index }))
+          .filter(({ level }) =>
+            dcaLevelTriggered(
+              level,
+              startDcaLevelGroups(this.indicatorGroupsToUse, level.key),
+              (uuid) => activeIds.has(`${uuid}@${symbol}`),
+              (uuid) => loadedIds.has(`${uuid}@${symbol}`),
+            ),
+          )
+        for (const { level, index } of fired) {
+          const levelIds = new Set(
+            level.indicators.map((li) => `${li.uuid}@${symbol}`),
+          )
+          for (const i of startDcaStatus.filter((s) => levelIds.has(s.id))) {
+            Strategy.indicators = Strategy.indicators.map((is) => {
+              if (i.id === is.id) {
+                return {
+                  ...i,
+                  status: {
+                    ...i.status,
+                    status: i.status.statusTo
+                      ? i.status.statusTo >
+                        timeIntervalMap[i.interval] + nextBar.time
+                        ? i.status.status
+                        : false
+                      : false,
+                  },
+                }
               }
-            }
-            return is
-          })
-          const index = startDca.findIndex((si) => si.id === i.id)
+              return is
+            })
+          }
           this.addDCAOrder(
             index,
             /* lowestBar?.close ?? */ nextBar.close,

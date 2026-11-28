@@ -1,7 +1,9 @@
+import { startDcaLevelAnchors } from './ti/levels'
 import { groupStandsAlone } from './ti/groupLogic'
 import { v4 } from 'uuid'
 import { StrategyContextManager } from './context'
 import { checkNumber } from '../../helper/utils'
+import * as calendar from '../../helper/calendar'
 import {
   closedOutcomesNewestFirst,
   hasConsecutiveStreak,
@@ -196,6 +198,8 @@ export type StrategyInput = {
   exchange: ExchangeEnum
   /** 1.8.0 — optional host hooks; inert when absent */
   hooks?: DCABacktestHooks
+  /** budget cap — see DCABacktestingInput.enforceBalances */
+  enforceBalances?: boolean
 }
 
 export type DataType = {
@@ -534,6 +538,15 @@ export abstract class Strategy implements StrategyInterface {
 
   private readonly balances?: Asset[] | null
 
+  /** budget cap: `balances` is a hard budget */
+  private readonly enforceBalances: boolean = false
+
+  /**
+   * The zone the day / month / year stats are bucketed in: the input's
+   * `timezone`, or UTC — never the zone of the machine running the backtest.
+   */
+  private readonly calendarZone: string = 'UTC'
+
   private gridsOnPrice: Map<string, DCAGrid[]> = new Map()
 
   private pricesCache: Map<
@@ -798,6 +811,10 @@ export abstract class Strategy implements StrategyInterface {
   }
 
   // ─── host hooks (1.8.0) — inert unless `hooks` is set ──────────────────────
+
+  static get budgetSkipped() {
+    return StrategyContextManager.getActiveContext().budgetSkipped
+  }
 
   static get hooks(): DCABacktestHooks | undefined {
     return StrategyContextManager.getActiveContext().hooks
@@ -1251,6 +1268,8 @@ export abstract class Strategy implements StrategyInterface {
     this.prices = prices
     Strategy.interval = interval
     this.balances = balances
+    this.enforceBalances = !!input.enforceBalances
+    this.calendarZone = calendar.calendarZone(input.timezone)
     this.slippage = slippage
   }
 
@@ -2474,6 +2493,57 @@ export abstract class Strategy implements StrategyInterface {
     return []
   }
 
+  /**
+   * budget cap: the budget row (asset and passed amount) a new order of
+   * this bot spends from, or null when no budget applies.
+   */
+  private budgetRow(s: string): { asset: string; amount: number } | null {
+    if (!this.enforceBalances || Strategy.combo || this.futures) {
+      return null
+    }
+    const symbol = this.symbols.get(s)
+    if (!symbol) {
+      return null
+    }
+    // spot: a long buys with quote, a short sells base
+    const asset = this.long ? symbol.quoteAsset.name : symbol.baseAsset.name
+    const row = (this.balances ?? []).find((b) => b.asset === asset)
+    if (!row) {
+      return null
+    }
+    return { asset, amount: +(row.free ?? '0') }
+  }
+
+  /**
+   * budget cap: free budget = passed amount + profit kept in that
+   * asset - what every open deal spending the same asset holds.
+   */
+  private budgetFree(s: string): number | null {
+    const row = this.budgetRow(s)
+    if (!row) {
+      return null
+    }
+    const profitInAsset = this.long ? !this.profitBase : this.profitBase
+    let held = 0
+    for (const d of Strategy.getDeals('open')) {
+      const spends = this.long
+        ? d.symbol.quoteAsset.name
+        : d.symbol.baseAsset.name
+      if (spends !== row.asset) {
+        continue
+      }
+      const u = this.getUsage(d).current
+      held += this.long ? u.quote : u.base
+    }
+    return row.amount + (profitInAsset ? Strategy.totalProfit : 0) - held
+  }
+
+  /** budget cap: what an order takes from the budget */
+  private budgetNeed(o: DCAGrid) {
+    // a long pays price * qty plus the fee in quote, a short sells qty base
+    return this.long ? o.qty * o.price * (1 + this.userFee) : o.qty
+  }
+
   private getBalances(s: string): Asset[] | null | undefined {
     const symbol = this.symbols.get(s)
     if (!symbol) {
@@ -2710,6 +2780,7 @@ export abstract class Strategy implements StrategyInterface {
     onlyReturn = false,
     cbIfNotOpened?: () => void,
   ) {
+    this.backfillUsdRates(s, price)
     if (!onlyReturn) {
       this.checkStartStopPrice(price, high, low)
     }
@@ -2788,6 +2859,8 @@ export abstract class Strategy implements StrategyInterface {
       sizeMultiplier = this.applicableSizeMultiplier(answer.m)
       sizeScope = answer.scope
     }
+    const prevLastOpened = Strategy.lastOpenedDeal
+    const prevLastOpenedSymbol = Strategy.lastOpenedDealPerSymbol.get(s)
     if (!onlyReturn) {
       Strategy.lastOpenedDeal = startTime
       Strategy.lastOpenedDealPerSymbol.set(s, startTime)
@@ -2902,6 +2975,19 @@ export abstract class Strategy implements StrategyInterface {
     const baseOrder = filledOrders[0]
     if (!baseOrder) {
       return
+    }
+    const budget = onlyReturn ? null : this.budgetFree(s)
+    if (budget !== null && this.budgetNeed(baseOrder) > budget + 1e-12) {
+      // budget cap: no money, no deal. The open never happened, so the
+      // cooldown clocks set above go back to what they were.
+      Strategy.budgetSkipped.deals += 1
+      Strategy.lastOpenedDeal = prevLastOpened
+      if (prevLastOpenedSymbol === undefined) {
+        Strategy.lastOpenedDealPerSymbol.delete(s)
+      } else {
+        Strategy.lastOpenedDealPerSymbol.set(s, prevLastOpenedSymbol)
+      }
+      return cbIfNotOpened && cbIfNotOpened()
     }
     if (!onlyReturn) {
       this.updatePositionWithOrder(baseOrder, s)
@@ -3077,9 +3163,7 @@ export abstract class Strategy implements StrategyInterface {
       levels: {
         all: this.settings.useDca
           ? this.settings.dcaCondition === DCAConditionEnum.indicators
-            ? this.settings.indicators.filter(
-                (si) => si.indicatorAction === IndicatorAction.startDca,
-              ).length + 1
+            ? startDcaLevelAnchors(this.settings.indicators).length + 1
             : this.settings.dcaCondition === DCAConditionEnum.custom
               ? (this.settings.dcaCustom ?? []).length + 1
               : initialOrders.filter((o) => o.type === DCAOrderTypeEnum.dca)
@@ -3203,6 +3287,15 @@ export abstract class Strategy implements StrategyInterface {
         // 1.12.0 (spec 139 §2.2): a position is funded for its entry limit
         balance *= this.positionBudgetEntries
         balanceForProfit *= this.positionBudgetEntries
+      }
+      const budgetRow = this.budgetRow(s)
+      if (budgetRow) {
+        // budget cap: the bot is funded with the budget, not with
+        // what its deal limit could use
+        balance = budgetRow.amount
+        balanceForProfit = this.long
+          ? budgetRow.amount * (this.profitBase ? 1 / deal.startPrice : 1)
+          : budgetRow.amount * (this.profitBase ? 1 : deal.startPrice)
       }
 
       Strategy.balance.set(key, balance)
@@ -3395,16 +3488,19 @@ export abstract class Strategy implements StrategyInterface {
     if (!s) {
       return 1
     }
-    return findUSDRate(
-      type === 'base'
-        ? s.baseAsset.name
-        : type === 'quote'
-          ? s.quoteAsset.name
-          : this.profitBase
-            ? s.baseAsset.name
-            : s.quoteAsset.name,
-      [{ symbol, price }, ...this.prices.filter((p) => p.symbol !== symbol)],
-    )
+    const others = this.prices.filter((p) => p.symbol !== symbol)
+    const base = type === 'base' || (type === undefined && this.profitBase)
+    // findUSDRate tries BASE/USDT before BASE/<quote>, so off a USDT quote it
+    // would take the live BASE/USDT price over this pair's own price at the
+    // bar. The quote's rate is read without this pair: with it, a quote that
+    // has no USDT pair is crossed through it back to the live BASE/USDT price.
+    if (base && s.quoteAsset.name !== 'USDT') {
+      return price * findUSDRate(s.quoteAsset.name, others)
+    }
+    return findUSDRate(base ? s.baseAsset.name : s.quoteAsset.name, [
+      { symbol, price },
+      ...others,
+    ])
   }
 
   private updateDealVolume(deal: Deal /* , bar: FullBar */) {
@@ -4399,9 +4495,7 @@ export abstract class Strategy implements StrategyInterface {
       (dd) => dd.lastFilled + 1 === index + 1,
     )) {
       if (this.settings.dcaCondition === DCAConditionEnum.indicators) {
-        const ind = this.settings.indicators.filter(
-          (i) => i.indicatorAction === IndicatorAction.startDca,
-        )[index]
+        const ind = startDcaLevelAnchors(this.settings.indicators)[index]
         if (ind) {
           const botFunctions = this.botFunctions.get(d.symbol.pair)
           if (!botFunctions) {
@@ -4442,13 +4536,42 @@ export abstract class Strategy implements StrategyInterface {
   }
 
   private async processDCAOrders(d: Deal, b: FullBar) {
-    const filledDCA = d.activeOrders
+    let filledDCA = d.activeOrders
       .filter(
         (o) =>
           o.type === DCAOrderTypeEnum.dca || o.type === DCAOrderTypeEnum.bo,
       )
       .filter(this.filterFn.filledOrders(b))
       .map((o) => ({ ...o, filledTime: b.time }))
+    const budget = filledDCA.length > 0 ? this.budgetFree(d.symbol.pair) : null
+    if (budget !== null) {
+      // budget cap: in fill order, each DCA order must fit what the
+      // orders before it left. A refused order is dropped (live, the
+      // exchange rejects it), so it cannot fill later at another price.
+      const ordered = [...filledDCA].sort((a, B) =>
+        this.long ? B.price - a.price : a.price - B.price,
+      )
+      let left = budget
+      const refused = new Set<string>()
+      const kept: typeof filledDCA = []
+      for (const o of ordered) {
+        const need = o.type === DCAOrderTypeEnum.dca ? this.budgetNeed(o) : 0
+        if (need <= left + 1e-12) {
+          left -= need
+          kept.push(o)
+        } else {
+          Strategy.budgetSkipped.dca += 1
+          Strategy.budgetSkipped.dcaOrders.add(
+            `${d.id}:${o.levelNumber ?? d.lastFilled}`,
+          )
+          refused.add(o.id)
+        }
+      }
+      if (refused.size) {
+        d.activeOrders = d.activeOrders.filter((o) => !refused.has(o.id))
+      }
+      filledDCA = kept
+    }
     if (filledDCA.length > 0) {
       for (const o of filledDCA.sort((a, B) =>
         this.long ? B.price - a.price : a.price - B.price,
@@ -5836,6 +5959,7 @@ export abstract class Strategy implements StrategyInterface {
     }
     const fullSymbol = this.symbols.get(b.symbol)
     if (fullSymbol) {
+      this.backfillUsdRates(b.symbol, b.close)
       const k = this.futures
         ? this.coinm
           ? fullSymbol.baseAsset.name
@@ -6591,10 +6715,47 @@ export abstract class Strategy implements StrategyInterface {
     }
   }
 
-  private getRate() {
-    const usdRateQuote = this.usdRateQuote.values().next().value ?? 1
-    const usdRateBase = this.usdRateBase.values().next().value ?? 1
-    const usdRate = this.usdRate.values().next().value ?? 1
+  /**
+   * USD rate of the currency usage is measured in. With `at`, the rate at that
+   * symbol's price (e.g. the last bar of the test) instead of the host's live
+   * price list.
+   */
+  /**
+   * The host's live price list may not carry an asset (a tokenised stock
+   * such as RAAPL on Bitget). findUSDRate then returns 0, and on a short spot
+   * bot — budgeted in the base — every USD figure, the % base and the equity
+   * shift collapse to 0. A rate the list could not supply is taken from the
+   * pair's own price at its first bar; a rate the list did supply is kept.
+   */
+  private backfillUsdRates(symbol: string, price: number) {
+    if (!(price > 0)) {
+      return
+    }
+    const fill = (map: Map<string, number>, type?: 'base' | 'quote') => {
+      const cur = map.get(symbol)
+      if (cur !== undefined && cur > 0 && isFinite(cur)) {
+        return
+      }
+      const rate = this.getUsdRate(symbol, price, type)
+      if (rate > 0 && isFinite(rate)) {
+        map.set(symbol, rate)
+      }
+    }
+    fill(this.usdRate)
+    fill(this.usdRateBase, 'base')
+    fill(this.usdRateQuote, 'quote')
+  }
+
+  private getRate(at?: { symbol: string; price: number }) {
+    const usdRateQuote = at
+      ? this.getUsdRate(at.symbol, at.price, 'quote')
+      : (this.usdRateQuote.values().next().value ?? 1)
+    const usdRateBase = at
+      ? this.getUsdRate(at.symbol, at.price, 'base')
+      : (this.usdRateBase.values().next().value ?? 1)
+    const usdRate = at
+      ? this.getUsdRate(at.symbol, at.price)
+      : (this.usdRate.values().next().value ?? 1)
     return this.futures
       ? usdRate
       : this.long
@@ -6755,15 +6916,15 @@ export abstract class Strategy implements StrategyInterface {
     if (!first) {
       return 0
     }
-    const startDate = new Date(first.startTime)
-    startDate.setHours(0, 0, 0, 0)
+    const zone = this.calendarZone
+    let dayStart = calendar.startOfDay(first.startTime, zone)
     const x: number[] = []
     const y: number[] = []
     let cwr = 0
     for (
-      let i = startDate.getTime(), prev = 0, day = 1;
+      let i = dayStart, prev = 0, day = 1;
       prev <= (lastDataItem?.time ?? -1);
-      i = startDate.getTime(), day++
+      i = dayStart, day++
     ) {
       const _deals = Strategy.getDeals('closed').filter(
         (d) => d.closedTime && d.closedTime >= prev && d.closedTime < i,
@@ -6790,7 +6951,7 @@ export abstract class Strategy implements StrategyInterface {
       x.push(day)
       y.push((y[y.length - 1] ?? 0) + (usage === 0 ? 0 : profit / usage))
 
-      startDate.setHours(24)
+      dayStart = calendar.nextDay(dayStart, zone)
 
       prev = i
     }
@@ -6862,6 +7023,7 @@ export abstract class Strategy implements StrategyInterface {
         price: o.price,
         side: o.side,
         id: o.id,
+        qty: o.qty,
         filledTime: o.filledTime,
         startTime: o.startTime,
         dealId: o.dealId,
@@ -6924,6 +7086,12 @@ export abstract class Strategy implements StrategyInterface {
     this.gridsOnPrice = new Map()
     this.pricesCache = new Map()
     const startResultProcessing = new Date().getTime()
+    // the result is built on this instance, which may never have seen a bar
+    // (per-symbol instances run them): backfill its rates from each pair's
+    // first bar, as the instance that opened the deals did
+    for (const [symbol, bar] of firstData) {
+      this.backfillUsdRates(symbol, bar.close)
+    }
     let allDeals = Strategy.getDeals()
     allDeals = allDeals.map((d) => {
       const symbol = this.symbols.get(d.symbol.pair)
@@ -7142,7 +7310,10 @@ export abstract class Strategy implements StrategyInterface {
                 (this.long ? 1 : -1)) -
             commission
 
-          const usdRateCurrent = this.usdRate.get(od.symbol.pair) ?? 1
+          // Convert at the last bar's price, the same price the deal is valued
+          // at — not the host's live price list, which is today's price.
+          const markAt = { symbol: od.symbol.pair, price: markPrice }
+          const usdRateCurrent = this.getUsdRate(markAt.symbol, markAt.price)
           unrealizedPnL += unPnl
           unrealizedPnLUsd += unPnl * usdRateCurrent
           const dealUsage =
@@ -7166,7 +7337,7 @@ export abstract class Strategy implements StrategyInterface {
                   : od.usage.current
                       .base) /* * (this.profitBase ? 1 : tpPrice) */ /
               this.leverage) *
-            this.getRate()
+            this.getRate(markAt)
           unrealizedUsage += dealUsage
           unrealizedByDeal.set(od.id, {
             total: this.math.round(
@@ -7260,17 +7431,17 @@ export abstract class Strategy implements StrategyInterface {
     if (workingDays > 3 && closedDeals.length > 0) {
       const dealsByStart = closedDeals.sort((a, b) => a.startTime - b.startTime)
       const [first] = dealsByStart
-      const startDate = new Date(first.startTime)
-      startDate.setHours(0, 0, 0, 0)
+      const zone = this.calendarZone
+      let periodStart = calendar.startOfDay(first.startTime, zone)
       periodRatio = 365
       if (workingDays - 90 > 0) {
-        startDate.setDate(1)
+        periodStart = calendar.startOfMonth(first.startTime, zone)
         periodRatio = 12
       }
       for (
-        let i = startDate.getTime(), prev = 0;
+        let i = periodStart, prev = 0;
         prev <= (lastDataItem?.time ?? -1);
-        i = startDate.getTime()
+        i = periodStart
       ) {
         const deals = allDeals.filter(
           (d) => d.closedTime && d.closedTime >= prev && d.closedTime < i,
@@ -7279,10 +7450,10 @@ export abstract class Strategy implements StrategyInterface {
         const profit = deals.reduce((acc, v) => (acc += v.profit.total), 0)
         profitByPeriod.push(profit)
         if (periodRatio === 365) {
-          startDate.setHours(24)
+          periodStart = calendar.nextDay(periodStart, zone)
         }
         if (periodRatio === 12) {
-          startDate.setMonth(startDate.getMonth() + 1)
+          periodStart = calendar.nextMonth(periodStart, zone)
         }
         prev = i
       }
@@ -7293,12 +7464,27 @@ export abstract class Strategy implements StrategyInterface {
       Math.max(maxTheoreticalUsage, maxDealUsage, maxBotUsage),
       precision,
     )
-    const maxTheoreticalUsageWithRate = [
-      OrderSizeTypeEnum.percFree,
-      OrderSizeTypeEnum.percTotal,
-    ].includes(this.settings.orderSizeType)
-      ? Strategy.initialBalanceUsd
-      : maxTheoreticalUsageValue * this.getRate()
+    // budget cap: with a hard budget the capital is that budget, the
+    // same as for order sizes taken from the balance
+    const budgeted = [...this.symbols.keys()].some(
+      (s) => this.budgetRow(s) !== null,
+    )
+    // the capital is valued at the run's first bar, as buy & hold is: off a
+    // live rate a short spot bot (capital in the base) was worth today's
+    // price at t0, a head start over buy & hold that never existed
+    const capitalSymbol = this.symbols.keys().next().value
+    const capitalBar = capitalSymbol ? firstData.get(capitalSymbol) : undefined
+    const capitalRateAt =
+      capitalSymbol && capitalBar && capitalBar.close > 0
+        ? { symbol: capitalSymbol, price: capitalBar.close }
+        : undefined
+    const maxTheoreticalUsageWithRate =
+      budgeted ||
+      [OrderSizeTypeEnum.percFree, OrderSizeTypeEnum.percTotal].includes(
+        this.settings.orderSizeType,
+      )
+        ? Strategy.initialBalanceUsd
+        : maxTheoreticalUsageValue * this.getRate(capitalRateAt)
     // 1.28.0: the run starts from the whole budget, not from
     // `initialBalanceUsd` (the first deal's pair budget only), and the headline
     // drawdown / run-up are % of that fixed budget — the base of
@@ -7447,12 +7633,8 @@ export abstract class Strategy implements StrategyInterface {
       // overshooting its bound by one period).
       let i = firstDataTime
       while (i < lastDataTime) {
-        const monthlyStart = new Date(i)
-        monthlyStart.setDate(1)
-        monthlyStart.setHours(0, 0, 0, 0)
-        const nextMonth = new Date(monthlyStart)
-        nextMonth.setDate(1)
-        nextMonth.setMonth(nextMonth.getMonth() + 1)
+        const monthlyStart = calendar.startOfMonth(i, this.calendarZone)
+        const nextMonth = calendar.nextMonth(monthlyStart, this.calendarZone)
         // `nextMonth` is always > `i` (i lies inside [monthlyStart, nextMonth)),
         // so the loop always advances.
         i = +nextMonth
@@ -7492,10 +7674,7 @@ export abstract class Strategy implements StrategyInterface {
         i < lastDataTime + 365 * 24 * 60 * 60 * 1000;
         i += 365 * 24 * 60 * 60 * 1000
       ) {
-        const yearStart = new Date(i)
-        yearStart.setDate(1)
-        yearStart.setHours(0, 0, 0, 0)
-        yearStart.setMonth(0)
+        const yearStart = calendar.startOfYear(i, this.calendarZone)
         const findYear = periodicStats.find(
           (p) => p.startTime === +yearStart && p.period === 'year',
         )
@@ -7508,8 +7687,7 @@ export abstract class Strategy implements StrategyInterface {
         ) {
           continue
         }
-        const nextYear = new Date(yearStart)
-        nextYear.setFullYear(nextYear.getFullYear() + 1)
+        const nextYear = calendar.nextYear(yearStart, this.calendarZone)
         const yearlyDeals = allDeals.filter(
           (d) =>
             d.closedTime &&
@@ -7603,8 +7781,29 @@ export abstract class Strategy implements StrategyInterface {
         annualizedReturn = this.math.round(annualizedReturn, 2)
       }
     }
+    const skipped = Strategy.budgetSkipped
+    if (skipped.deals || skipped.dca) {
+      Strategy.messages.push(
+        `Budget limit: refused for lack of funds ${skipped.deals} deal start attempt(s) and ${skipped.dca} DCA order attempt(s) (${skipped.dcaOrders.size} distinct DCA order(s), deal + level).`,
+      )
+    }
+    let budgetLimit: DCABacktestingResult['budgetLimit']
+    for (const s of this.symbols.keys()) {
+      const row = this.budgetRow(s)
+      if (row) {
+        budgetLimit = {
+          asset: row.asset,
+          budget: row.amount,
+          dealsSkipped: skipped.deals,
+          dcaRefused: skipped.dcaOrders.size,
+          dcaRefusedAttempts: skipped.dca,
+        }
+        break
+      }
+    }
     const result: DCABacktestingResult = {
       messages: [...new Set(Strategy.messages)],
+      ...(budgetLimit ? { budgetLimit } : {}),
       portfolio: Array.from(Strategy.portfolio, (v) => ({
         x: v[0],
         y: this.math.round(v[1] + equityShift),

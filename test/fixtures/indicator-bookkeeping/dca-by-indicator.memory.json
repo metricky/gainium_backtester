@@ -1,5 +1,5 @@
 {
-  "sha256": "2e87226912ef16ac06a2d2bcccf4aadeb4c4fe23af973a18e62dbaee8331a062",
+  "sha256": "086b69f2a700d6f8d65c1adc27990c8f5300b293068a35227fde4e6207edb4e7",
   "deals": 15,
   "closed": 15,
   "netProfitTotal": 45.0402,
@@ -7,6 +7,6 @@
   "indicatorsEvents": 1472,
   "fed": {
     "candles": 4346,
-    "sha256": "3f9fa7b0435a47d48d0549a30066145db3dc6204686160b4d3a9d47ceb256a68"
+    "sha256": "c567a7475f6033a5b5a1a6422aed1fc518c14fc894b98bebad4f37b7145a3243"
   }
 }

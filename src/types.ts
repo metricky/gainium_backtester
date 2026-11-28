@@ -18,6 +18,7 @@ import type {
   CandleResult,
   OrderBlockResult,
   SqueezeResult,
+  OBVResult,
 } from '@gainium/indicators'
 
 export const DirName = `../../tmp-backtester`
@@ -69,6 +70,9 @@ export enum IndicatorEnum {
   candle = 'CANDLE',
   ob = 'OB',
   sqz = 'SQZ',
+  obv = 'OBV',
+  cmf = 'CMF',
+  chop = 'CHOP',
 }
 
 /** Candle colour: which candle the colour is read from (the indicators package's CandleSourceEnum). */
@@ -237,6 +241,9 @@ export enum MAEnum {
   hma = 'hma',
   rma = 'rma',
   mcginley = 'mcginley',
+  kama = 'kama',
+  alma = 'alma',
+  lsma = 'lsma',
 }
 
 export enum TradingviewAnalysisSignalEnum {
@@ -387,6 +394,8 @@ type DivergenceOscillators =
   | IndicatorEnum.vo
   | IndicatorEnum.bbpb
   | IndicatorEnum.stoch
+  | IndicatorEnum.obv
+  | IndicatorEnum.cmf
 
 export enum RangeType {
   atr = 'ATR',
@@ -408,6 +417,15 @@ export type IndicatorConfigBackTesting =
       vwapAnchor: VWAPAnchorEnum
     }
   | { type: IndicatorEnum.ote; oteLeftBars: number; oteMinLegSize: number }
+  | {
+      // the stored settings; the loader resolves them as the indicators
+      // package's factory does (unusable = no indicator)
+      type: IndicatorEnum.obv
+      obvMaType?: MAEnum | string | null
+      obvMaLength?: number | string | null
+    }
+  | { type: IndicatorEnum.cmf; cmfLength?: number | string | null }
+  | { type: IndicatorEnum.chop; chopLength?: number | string | null }
   | { type: IndicatorEnum.candle; source: CandleSourceEnum }
   | { type: IndicatorEnum.ob; swingLength: number }
   | {
@@ -655,6 +673,8 @@ export type IndicatorHistory = { time: number } & (
   | { type: IndicatorEnum.candle; value: CandleResult }
   | { type: IndicatorEnum.ob; value: OrderBlockResult }
   | { type: IndicatorEnum.sqz; value: SqueezeResult }
+  | { type: IndicatorEnum.obv; value: OBVResult }
+  | { type: IndicatorEnum.cmf | IndicatorEnum.chop; value: { value: number } }
   /** in / out: the clock filter's status; levels: the SessionLevels result */
   | { type: IndicatorEnum.session; value: boolean | SessionLevelsResult }
 )
@@ -668,6 +688,10 @@ export type SettingsIndicators = {
   indicatorCondition: IndicatorStartConditionEnum
   groupId: string
   uuid: string
+  /** DCA by indicators: the ladder level of this `startDca` condition (spec 244). */
+  dcaLevel?: string
+  /** Display only: keep the indicator off the chart. */
+  hideOnChart?: boolean
   indicatorInterval: ExchangeIntervals
   signal?: TradingviewAnalysisSignalEnum
   condition?: TradingviewAnalysisConditionEnum
@@ -877,6 +901,18 @@ export type SettingsIndicators = {
   divRangeLower?: number
   /** Divergence: most bars between pivots (2..500); missing = 60, as before. */
   divRangeUpper?: number
+  /**
+   * OBV: average of the OBV line (the indicators package's OBV_MA_TYPES),
+   * missing = sma. The condition is OBV against this average (cu / cd /
+   * gt / lt); OBV has no value field.
+   */
+  obvMaType?: MAEnum
+  /** OBV: length of that average (1..1000), missing = 20. */
+  obvMaLength?: number
+  /** Chaikin Money Flow: length (1..1000), missing = 20. */
+  cmfLength?: number
+  /** Choppiness Index: length (2..1000), missing = 14. */
+  chopLength?: number
   /**
    * Session Price levels: where the condition is evaluated — missing /
    * 'session' only inside the session (as before), 'outside' only outside it,
@@ -1093,6 +1129,8 @@ export type SettingsIndicatorGroup = {
    * the bot-level logic (startDealLogic, stopDealLogic, ...).
    */
   join?: IndicatorsLogicEnum
+  /** `startDca` groups only: the DCA ladder level they hold (spec 244). */
+  dcaLevel?: string
 }
 
 export enum RRSlTypeEnum {
@@ -1708,6 +1746,8 @@ export type PreparedGrid = {
   // ties a grid order to its `mingrids[]` entry.
   type?: DCAOrderTypeEnum
   minigridId?: string
+  /** Filled base quantity, so charts can size a fill by its value. */
+  qty?: number
   /** 1.12.0 — a single-position entry after the base order */
   positionEntry?: boolean
 }
@@ -1792,6 +1832,15 @@ export type DCABacktestingInput = BacktestingInput<DCABotSettings> & {
    * every dashboard — the engine runs exactly as before.
    */
   hooks?: DCABacktestHooks
+  /**
+   * budget cap: treat `balances` as the bot's real budget. A base order
+   * or a DCA order that the free amount of the asset it spends cannot pay for
+   * is skipped, as the live bot's balance check does, and the profit % is
+   * measured against that budget. Free = the passed `free` amount + profit
+   * kept in that asset - what open deals hold. Spot DCA bots only (combo and
+   * futures ignore it). Absent or false: the engine runs exactly as before.
+   */
+  enforceBalances?: boolean
 }
 
 /** A deal the start condition is about to open (all engine gates passed). */
@@ -1883,6 +1932,12 @@ export type BacktestingInput<T> = {
   combo?: boolean
   trades?: boolean
   multi?: boolean
+  /**
+   * IANA zone the day / month / year stats (CWR, Sharpe, Sortino, profit by
+   * period, periodic stats) are bucketed in. Missing or invalid = UTC; the
+   * zone of the machine running the backtest is never used, so a server and
+   * a browser given the same input report the same stats.
+   */
   timezone?: string | null
   fullResult?: boolean
   useFile?: boolean
@@ -2106,6 +2161,18 @@ export type DCABacktestingResult = {
   periodicStats?: PeriodicStats[]
   dealStats?: DealStats
   messages?: string[]
+  /**
+   * budget cap — present only when `enforceBalances` applied a budget.
+   * `dcaRefused` counts distinct DCA orders (deal + level);
+   * `dcaRefusedAttempts` counts every refusal, retries included.
+   */
+  budgetLimit?: {
+    asset: string
+    budget: number
+    dealsSkipped: number
+    dcaRefused: number
+    dcaRefusedAttempts: number
+  }
 }
 
 export enum FuturesStrategyEnum {

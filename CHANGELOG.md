@@ -5,6 +5,66 @@ All notable changes to the Gainium Backtester library will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.32.5] - 2026-11-27
+
+### Fixed
+
+- Short spot bots on an asset missing from the live price list no longer report 0% for every percentage figure; the capital is valued at the run's first bar, so the equity curve starts level with buy & hold
+
+## [1.32.4] - 2026-11-26
+
+### Fixed
+
+- Backtest day, month and year stats (CWR, Sharpe, Sortino, profit by period, periodic stats) are bucketed in the backtest's timezone input, or UTC when none is given, instead of the zone of the machine running the backtest. The same backtest now reports the same stats on a server and in a browser. A browser that passes its own zone sees no change. Applies to DCA, combo, hedge and grid
+
+## [1.32.3] - 2026-11-26
+
+### Fixed
+
+- Test suite: golden results are the same on every machine. Mocha runs in UTC (the DCA stats bucket days at local midnight, so goldens cut in one zone failed in another), and the golden candle generators use a sine rounded to 1e-9 (V8's Math.sin differs in the last bit between x64 and arm64). Goldens regenerated; only their sha256 changes, deal counts, profit and drawdown are identical. No engine or result change
+
+## [1.32.2] - 2026-11-26
+
+### Added
+
+- Prepared backtest deals carry each filled order's base quantity (`qty`), so charts can size fills by value.
+
+## [1.32.1] - 2026-11-25
+
+### Fixed
+
+- On pairs not quoted in USDT (for example BTC/USDC), base-currency profit in a DCA, combo or grid backtest is converted to USD at the pair's own price in the test instead of the current BASE/USDT market price
+
+## [1.32.0] - 2026-11-22
+
+### Added
+
+- DCA backtests can treat the passed balance as a hard budget (`enforceBalances`): deals and DCA orders the free budget cannot pay for are skipped, and the result reports the skipped counts in `budgetLimit`
+
+## [1.31.2] - 2026-11-18
+
+### Fixed
+
+- Unrealized PnL of deals open at the end of a backtest is converted to USD at the last bar's price instead of the current market price
+
+## [1.31.1] - 2026-11-16
+
+### Fixed
+
+- Test suite: the result fingerprint no longer hashes the closed-deals summary, which is computed from the deals already hashed; goldens cut before that summary existed match again, unchanged. No engine or result change
+
+## [1.31.0] - 2026-11-16
+
+### Added
+
+- On-Balance Volume, Chaikin Money Flow and Choppiness Index start/close conditions, OBV and CMF as divergence oscillators, and KAMA, ALMA and LSMA moving-average types.
+
+## [1.30.0] - 2026-11-16
+
+### Added
+
+- DCA by indicators: several indicator conditions per DCA level, matching the live engine
+
 ## [1.29.2] - 2026-11-11
 
 ### Changed
