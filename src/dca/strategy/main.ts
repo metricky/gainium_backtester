@@ -6006,6 +6006,23 @@ export abstract class Strategy implements StrategyInterface {
     return diff / avg - this.userFee * 2 > 0
   }
 
+  /** Local DCA/Combo opt-out only; never interpret legacy TTP name flags. */
+  private liquidationDisabled(): boolean {
+    const name = this.settings.name ?? ''
+    const separator = name.search(/[|#]/)
+    if (separator < 0) {
+      return false
+    }
+    let disabled = false
+    for (const token of name.slice(separator + 1).split(/[\s,;|#]+/)) {
+      const flag = /^liqoff=(0|1)$/i.exec(token)
+      if (flag) {
+        disabled = flag[1] === '1'
+      }
+    }
+    return disabled
+  }
+
   private checkPosition(b: FullBar) {
     if (!this.futures) {
       return
@@ -6024,9 +6041,11 @@ export abstract class Strategy implements StrategyInterface {
     if (maxPrice === 0 || maxPrice < b.high) {
       Strategy.maxPrice.set(b.symbol, b.high)
     }
-    const close = long
-      ? current.liquidationPrice > price
-      : current.liquidationPrice < price
+    const close =
+      !this.liquidationDisabled() &&
+      (long
+        ? current.liquidationPrice > price
+        : current.liquidationPrice < price)
     if (close) {
       const allDeals = Strategy.getDeals('open', b.symbol)
       for (const d of allDeals) {
