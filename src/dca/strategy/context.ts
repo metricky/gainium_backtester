@@ -44,6 +44,8 @@ export class StrategyContext {
   public combo = false
   public rangeStatus = false
   public preventOpen = false
+  /** spec 022: the pair whose stop-bot signal is on for the current bar */
+  public stopPendingSymbol?: string
   public trades?: boolean
   public useFile?: boolean
   public fullResult?: boolean
@@ -74,6 +76,26 @@ export class StrategyContext {
   public sourceDataMap: Map<ExchangeIntervals, Map<string, FullBar[]>> =
     new Map()
   public portfolio: Map<number, number> = new Map()
+  /**
+   * spec 019 — bar-close equity of every lowest-interval bar, for the max
+   * equity drawdown (the `portfolio` chart above keeps only ~100 points).
+   * `equityBarKey` is the `${symbol}-${time}` of the lowest-interval bar being
+   * processed; the open time's equity is summed over its pairs and folded
+   * into `seriesLossE` when the next time starts, so only one time is held.
+   */
+  public equityBarKey = ''
+  public equityTrack = {
+    time: -1,
+    value: 0,
+    symbols: new Set<string>(),
+    started: false,
+  }
+  /**
+   * spec 020 — receives each folded open time's equity (time, USD). A hedge
+   * sets it on each leg's context to sum the legs per bar for the Combined
+   * drawdown. Unset (the default) for every other backtest.
+   */
+  public equitySink?: (time: number, equity: number) => void
   public indicatorEvents: IndicatorsEvents[] = []
   public indicators: Indicator[] = []
 
@@ -104,6 +126,8 @@ export class StrategyContext {
   // Financial tracking
   public profits: Profit[] = []
   public totalProfit = 0
+  /** The part of `totalProfit` taken in the pair's other currency. */
+  public totalProfitOther = 0
   public totalProfitUsd = 0
   public totalProfitPerSymbol: Map<string, number> = new Map()
   public totalProfitUsdPerSymbol: Map<string, number> = new Map()
@@ -206,6 +230,14 @@ export class StrategyContext {
     this.data = []
     this.portfolio.clear()
     this.portfolioTimes.clear()
+    this.equityBarKey = ''
+    this.equityTrack = {
+      time: -1,
+      value: 0,
+      symbols: new Set<string>(),
+      started: false,
+    }
+    this.equitySink = undefined
     this.candleTimes.clear()
     this.indicatorEvents = []
     this.workingShift = []
@@ -224,6 +256,7 @@ export class StrategyContext {
     this.lastClosedDealByTriggerPerSymbol.clear()
     this.lastPricesPerSymbol.clear()
     this.totalProfit = 0
+    this.totalProfitOther = 0
     this.totalProfitUsd = 0
     this.totalProfitPerSymbol.clear()
     this.totalProfitUsdPerSymbol.clear()

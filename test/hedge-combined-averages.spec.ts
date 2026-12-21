@@ -461,17 +461,98 @@ describe('Hedge Combined result on a real run (spec 017)', () => {
     )
     expect(h.financial.maxDrawDownEquityUsd).to.be.a('number')
     expect(h.financial.maxDrawDownEquityUsd).to.be.at.most(0)
-    // parity: the curve DD of one leg alone equals that leg's own figure
+    // a leg's own figure reads every bar (spec 019), its curve only the
+    // sampled points, so the curve DD of one leg alone never exceeds it
     const helper = (
       bt as unknown as {
         curveDrawdown: (c: { x: number; y: number }[]) => number
       }
     ).curveDrawdown
     for (const legResult of [l, s]) {
-      expect(-helper.call(bt, legResult.portfolio!)).to.be.closeTo(
-        legResult.financial.maxDrawDownEquityUsd!,
-        0.0100001,
+      expect(-helper.call(bt, legResult.portfolio!)).to.be.at.least(
+        legResult.financial.maxDrawDownEquityUsd! - 0.0100001,
       )
     }
+    // parity (spec 020): the per-bar series the Combined figure is folded
+    // from gives, for one leg alone, exactly that leg's own figure
+    const inner = bt as unknown as {
+      equitySeries: Record<'long' | 'short', { x: number[]; y: number[] }>
+      combinedEquityDrawdown: (
+        a: { x: number[]; y: number[] },
+        b: { x: number[]; y: number[] },
+      ) => number
+    }
+    const none = { x: [], y: [] }
+    for (const [k, legResult] of [
+      ['long', l],
+      ['short', s],
+    ] as const) {
+      expect(
+        -inner.combinedEquityDrawdown.call(bt, inner.equitySeries[k], none),
+      ).to.be.closeTo(legResult.financial.maxDrawDownEquityUsd!, 0.0100001)
+    }
+  })
+})
+
+/**
+ * Spec 018. Combined maxDrawDownPerc is the % of the leg whose (worse)
+ * maxDrawDownUsd is shown beside it; a leg's % is >= 0, its USD <= 0.
+ */
+describe('Hedge Combined max drawdown % (spec 018)', () => {
+  const dd = (
+    r: DCABacktestingResult,
+    usd: number,
+    perc: number,
+  ): DCABacktestingResult => ({
+    ...r,
+    financial: {
+      ...r.financial,
+      maxDrawDown: usd,
+      maxDrawDownUsd: usd,
+      maxDrawDownPerc: perc,
+    },
+  })
+
+  it('§1.1 one leg without drawdown does not zero the Combined %', () => {
+    const f = combine(dd(L, 0, 0), dd(S, -2198.74, 201.49)).hedgeResult
+      .financial
+    expect(f.maxDrawDownUsd).to.equal(-2198.74)
+    expect(f.maxDrawDownPerc).to.equal(201.49)
+  })
+
+  it('§1.1 the % comes from the worse-USD leg', () => {
+    const f = combine(dd(L, -2969.79, 27.83), dd(S, -10784.42, 374.11))
+      .hedgeResult.financial
+    expect(f.maxDrawDownUsd).to.equal(-10784.42)
+    expect(f.maxDrawDownPerc).to.equal(374.11)
+    // different budgets: larger loss in USD, smaller in %
+    const g = combine(dd(L, -1000, 10), dd(S, -500, 50)).hedgeResult.financial
+    expect(g.maxDrawDownUsd).to.equal(-1000)
+    expect(g.maxDrawDownPerc).to.equal(10)
+  })
+
+  it('§1.2 equal USD drawdowns take the larger %', () => {
+    const f = combine(dd(L, -500, 20), dd(S, -500, 30)).hedgeResult.financial
+    expect(f.maxDrawDownPerc).to.equal(30)
+  })
+
+  it('§1.3 no drawdown on either leg gives 0', () => {
+    const f = combine(dd(L, 0, 0), dd(S, 0, 0)).hedgeResult.financial
+    expect(f.maxDrawDownUsd).to.equal(0)
+    expect(f.maxDrawDownPerc).to.equal(0)
+  })
+
+  it('§4 max deal loss fields stay the worse (lowest) leg', () => {
+    const l = {
+      ...L,
+      financial: { ...L.financial, maxDealLossUsd: -50, maxDealLossPerc: -5 },
+    }
+    const s = {
+      ...S,
+      financial: { ...S.financial, maxDealLossUsd: -80, maxDealLossPerc: -8 },
+    }
+    const f = combine(l, s).hedgeResult.financial
+    expect(f.maxDealLossUsd).to.equal(-80)
+    expect(f.maxDealLossPerc).to.equal(-8)
   })
 })

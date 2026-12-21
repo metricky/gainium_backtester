@@ -5,6 +5,86 @@ All notable changes to the Gainium Backtester library will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.38.0] - 2026-12-19
+
+### Added
+
+- DCA: `profitSplitBase` keeps a share of the take profit in the base asset and takes the rest in quote, in one closing order. The kept amount is rounded down to the pair's lot step, and a deal closed at a loss keeps nothing
+
+## [1.37.7] - 2026-12-18
+
+### Fixed
+
+- DCA backtest monthly and yearly rows now count wins and losses the same way as the summary and per-pair stats. A deal that closed with a gain of under half a cent was a win in the summary and a loss in the periodic rows
+
+## [1.37.6] - 2026-12-18
+
+### Fixed
+
+- Backtests on short intervals no longer slow down with the size of the exchange price list: USD rates are looked up once per pair instead of on every bar
+
+## [1.37.5] - 2026-12-17
+
+### Fixed
+
+- Backtests: with an ASAP start, a deal opened at a candle's close is no longer checked against that same candle by the ASAP start itself (the first candle, and an extra deal opened while another is open); its first take-profit, stop-loss and DCA check is on the next candle.
+
+## [1.37.4] - 2026-12-17
+
+### Fixed
+
+- Backtests: a deal opened at a candle's close (ASAP start with indicator settings) is no longer closed inside that same candle at a price from before its entry; its first take-profit, stop-loss and DCA check is on the next candle.
+
+## [1.37.3] - 2026-12-16
+
+### Fixed
+
+- Backtests: when a stop-bot indicator stops the bot at a candle's open, an ASAP or timer deal no longer opens in that same candle. Before, that deal was closed at a price from before its own entry.
+
+## [1.37.2] - 2026-12-16
+
+### Fixed
+
+- DCA backtests that start deals ASAP or by timer and close them by indicator no longer close a deal at the open of the candle it entered at the close of; the deal is first eligible to close at the next candle's open, so a backtest can no longer book an exit price from before the entry
+
+## [1.37.1] - 2026-12-16
+
+### Fixed
+
+- DCA and combo backtests measure the max equity drawdown on every bar instead of only the points drawn on the equity chart, so a dip between two chart points is no longer missed
+- Hedge backtests measure the Combined max equity drawdown on both legs' equity at every bar instead of only the points drawn on the equity charts
+
+## [1.37.0] - 2026-12-14
+
+### Added
+
+- Aster spot (`aster`, `paperAster`) in the exchange list
+- Aster USDⓈ-M perpetuals (`asterUsdm`, `paperAsterUsdm`) in the exchange list
+
+## [1.36.1] - 2026-12-14
+
+### Fixed
+
+- Futures grid trailing keeps each level's base quantity, so a move never re-sizes the grid
+
+## [1.36.0] - 2026-12-14
+
+### Added
+
+- Grid trailing on linear futures grids: both directions shift the range one step (level count, budget and position size unchanged), a one-direction move carries the price stop loss, and a move can pause for the leverage limit
+
+## [1.35.0] - 2026-12-14
+
+### Added
+
+- Grid trailing up and trailing down: the grid moves up one step when price breaks above it, and adds buy levels below it down to a floor
+
+## [1.34.1] - 2026-12-13
+
+### Fixed
+
+- Hedge backtest Combined max drawdown % now belongs to the same leg as the drawdown amount shown beside it, instead of the smaller leg's % (often 0%)
+
 ## [1.34.0] - 2026-12-12
 
 ### Added

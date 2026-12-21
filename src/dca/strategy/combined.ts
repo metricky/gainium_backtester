@@ -235,6 +235,12 @@ class CombinedStrategy extends Strategy implements StrategyInterface {
       this.beforeHostBar(b, interval)
     }
     Strategy.lastPrice.set(b.symbol, b.close)
+    // spec 019: a lowest-interval bar's equity counts toward the drawdown
+    // (a host-driven bar comes without an interval)
+    Strategy.equityBarKey =
+      !interval || interval === Strategy.lowestInterval
+        ? `${b.symbol}-${b.time}`
+        : ''
     if (interval === Strategy.lowestInterval) {
       const size = _size || Strategy?.data?.[0]?.bar?.length || 0
       if (this.step === 0 && this.total === 0 && updateProgress) {
@@ -262,6 +268,11 @@ class CombinedStrategy extends Strategy implements StrategyInterface {
         }
         this.i++
       }
+    }
+    // spec 022: a stop-bot signal for this bar is known before the start
+    // strategies run
+    for (const s of this.strategies) {
+      s.beforeBar?.(b, interval)
     }
     for (const s of this.strategies) {
       if (this._stop) {

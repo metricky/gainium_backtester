@@ -61,6 +61,12 @@ class HedgeBacktesting extends Backtesting {
   private shortBacktester: DCABacktesting
   private sharedSettings?: HedgeBotSettings
   private hedgeCloses: HedgeClose[] = []
+  /**
+   * spec 020 — each leg's bar-close equity at every open time it valued
+   * (filled by the leg's equity sink; a repeat of the previous value is
+   * dropped, which the carry-forward merge reads back unchanged).
+   */
+  private equitySeries?: Record<'long' | 'short', { x: number[]; y: number[] }>
 
   constructor({
     longSettings,
@@ -407,6 +413,22 @@ class HedgeBacktesting extends Backtesting {
     this.longBacktester.strategy.loadData(longBars, longStartTime)
     this.setShortContext()
     this.shortBacktester.strategy.loadData(shortBars, shortStartTime)
+    // spec 020: collect each leg's per-bar equity for the Combined drawdown
+    const series = {
+      long: { x: [] as number[], y: [] as number[] },
+      short: { x: [] as number[], y: [] as number[] },
+    }
+    this.equitySeries = series
+    for (const leg of ['long', 'short'] as const) {
+      const out = series[leg]
+      StrategyContextManager.getContext(leg).equitySink = (time, equity) => {
+        if (out.y.length && out.y[out.y.length - 1] === equity) {
+          return
+        }
+        out.x.push(time)
+        out.y.push(equity)
+      }
+    }
     if (
       this.sharedSettings &&
       (this.sharedSettings.useSl || this.sharedSettings.useTp)
@@ -683,10 +705,16 @@ class HedgeBacktesting extends Backtesting {
       wb: number,
     ) =>
       wa + wb > 0 ? Math.round(((a ?? 0) * wa + (b ?? 0) * wb) / (wa + wb)) : 0
-    const equityDrawdownUsd = this.combinedEquityDrawdown(
-      longResult.portfolio,
-      shortResult.portfolio,
-    )
+    // spec 020: the legs' per-bar equity when the run collected it, else
+    // (results combined without a run) the legs' chart curves
+    const perBar = this.equitySeries
+    const equityDrawdownUsd =
+      perBar && (perBar.long.x.length || perBar.short.x.length)
+        ? this.combinedEquityDrawdown(perBar.long, perBar.short)
+        : this.combinedEquityDrawdown(
+            this.toSeries(longResult.portfolio),
+            this.toSeries(shortResult.portfolio),
+          )
 
     const confidenceGrade: {
       level: string
@@ -836,10 +864,19 @@ class HedgeBacktesting extends Backtesting {
             longResult.financial.maxDrawDownUsd,
             shortResult.financial.maxDrawDownUsd,
           ),
-          maxDrawDownPerc: Math.min(
-            longResult.financial.maxDrawDownPerc,
-            shortResult.financial.maxDrawDownPerc,
-          ),
+          // A leg's drawdown % is >= 0 while its USD is <= 0: take the % of
+          // the leg whose (worse) USD is reported above, larger % on a tie.
+          maxDrawDownPerc:
+            longResult.financial.maxDrawDownUsd <
+            shortResult.financial.maxDrawDownUsd
+              ? longResult.financial.maxDrawDownPerc
+              : longResult.financial.maxDrawDownUsd >
+                  shortResult.financial.maxDrawDownUsd
+                ? shortResult.financial.maxDrawDownPerc
+                : Math.max(
+                    longResult.financial.maxDrawDownPerc,
+                    shortResult.financial.maxDrawDownPerc,
+                  ),
           initialBalanceUsd:
             longResult.financial.initialBalanceUsd +
             shortResult.financial.initialBalanceUsd,
@@ -996,7 +1033,7 @@ class HedgeBacktesting extends Backtesting {
   }
 
   /** Largest peak-to-trough drop (USD, ≥ 0) of an equity curve. */
-  private curveDrawdown(curve: { x: number; y: number }[]) {
+  private curveDrawdown(curve: Iterable<{ y: number }>) {
     let peak = -Infinity
     let dd = 0
     for (const { y } of curve) {
@@ -1010,36 +1047,44 @@ class HedgeBacktesting extends Backtesting {
   }
 
   /**
-   * Drawdown of the combined equity: both legs' curves summed at every time
+   * Drawdown of the combined equity: both legs' series summed at every time
    * either leg has a point, a leg without one carrying its last value
-   * (its first value before it has any). Undefined when neither has a curve.
+   * (its first value before it has any). Undefined when neither has a point.
    */
   private combinedEquityDrawdown(
-    long?: { x: number; y: number }[],
-    short?: { x: number; y: number }[],
+    a: { x: number[]; y: number[] },
+    b: { x: number[]; y: number[] },
   ) {
-    const a = long ?? []
-    const b = short ?? []
-    if (!a.length && !b.length) {
+    if (!a.x.length && !b.x.length) {
       return undefined
     }
-    const times = [...new Set([...a, ...b].map((p) => p.x))].sort(
-      (p, q) => p - q,
-    )
+    return this.curveDrawdown(this.summedSeries(a, b))
+  }
+
+  /** both series are in time order: walk them together, O(n), no copy */
+  private *summedSeries(
+    a: { x: number[]; y: number[] },
+    b: { x: number[]; y: number[] },
+  ): Generator<{ y: number }> {
     let i = 0
     let j = 0
-    let ya = a[0]?.y ?? 0
-    let yb = b[0]?.y ?? 0
-    const curve = times.map((x) => {
-      while (i < a.length && a[i].x <= x) {
-        ya = a[i++].y
+    let ya = a.y[0] ?? 0
+    let yb = b.y[0] ?? 0
+    while (i < a.x.length || j < b.x.length) {
+      const x = Math.min(a.x[i] ?? Infinity, b.x[j] ?? Infinity)
+      while (i < a.x.length && a.x[i] <= x) {
+        ya = a.y[i++]
       }
-      while (j < b.length && b[j].x <= x) {
-        yb = b[j++].y
+      while (j < b.x.length && b.x[j] <= x) {
+        yb = b.y[j++]
       }
-      return { x, y: ya + yb }
-    })
-    return this.curveDrawdown(curve)
+      yield { y: ya + yb }
+    }
+  }
+
+  private toSeries(curve?: { x: number; y: number }[]) {
+    const c = [...(curve ?? [])].sort((p, q) => p.x - q.x)
+    return { x: c.map((p) => p.x), y: c.map((p) => p.y) }
   }
 
   private calculateCombinedPercentage(

@@ -1,6 +1,14 @@
 import { v4 } from 'uuid'
 import BotFunctions from '../../helper/botFunctions'
 import {
+  applyGridTrailingPlan,
+  gridTrailingOn,
+  gridTrailingStopLossAfter,
+  initGridTrailingState,
+  planGridTrailing,
+  type GridTrailingState,
+} from '../../helper/gridTrailing'
+import {
   BotOrderSideEnum,
   ExchangeIntervals,
   BotMarginTypeEnum,
@@ -194,6 +202,9 @@ export class Strategy implements StrategyInterface {
 
   private memoryOrders: Map<string, Grid[]> = new Map()
 
+  /** Spec 430: grid trailing state while the bot trails. */
+  private trailingState: GridTrailingState | null = null
+
   private fullResult?: boolean
 
   /** see GRIDStrategyInput.timezone — never the host machine's zone */
@@ -204,9 +215,11 @@ export class Strategy implements StrategyInterface {
       input
     this.fullResult = fullResult
     this.calendarZone = calendar.calendarZone(input.timezone)
-    this.settings = settings
+    // A copy: trailing (spec 430) moves the range during the run and must not
+    // write into the caller's settings object (a form's state in the browser).
+    this.settings = { ...settings }
     this.botFunctions = new BotFunctions(
-      settings,
+      this.settings,
       userFee,
       symbol,
       0,
@@ -995,6 +1008,24 @@ export class Strategy implements StrategyInterface {
     if (this.workingShift.length === 0) {
       this.startWorkingShift(bar.time)
       this.createGrids(bar.close, BotOrderSideEnum.buy)
+      if (gridTrailingOn(this.settings) && !this.trailingState) {
+        const levelBase = this.futures
+          ? this.botFunctions.utils.lastGridBaseAmount
+          : 0
+        // Futures levels are sized in base (spec 433): pin the base quantity.
+        const levelQuote = this.futures
+          ? levelBase * bar.close
+          : this.botFunctions.utils.lastGridQuoteAmount
+        if (levelQuote > 0) {
+          this.trailingState = initGridTrailingState(
+            this.settings,
+            levelQuote,
+            levelBase,
+          )
+          if (levelBase > 0) this.botFunctions.fixedBaseAmount = levelBase
+          else this.botFunctions.fixedQuoteAmount = levelQuote
+        }
+      }
     }
     const filledBuy = this.grids
       .filter((g) => g.side === BotOrderSideEnum.buy && g.price >= bar.low)
@@ -1023,11 +1054,71 @@ export class Strategy implements StrategyInterface {
       this.addAvgHistoryLine(bar.time)
     }
 
+    this.trail(bar)
+
     if (checkPortfolio) {
       this.values.push({
         value: this.currentBalances - this.initialBalances,
         time: bar.time,
       })
+    }
+  }
+
+  /**
+   * Spec 430: after this bar's fills, move or extend the grid, one step per
+   * bar at most (the planner's cooldown also holds on intervals below 1 m).
+   */
+  private trail(bar: Bar) {
+    const state = this.trailingState
+    if (!state || this.grids.length === 0) return
+    const plan = planGridTrailing({
+      settings: this.settings,
+      state,
+      price: bar.close,
+      now: bar.time,
+    })
+    if (plan.kind === 'none') return
+    const applied = applyGridTrailingPlan(this.settings, state, plan, bar.time)
+    this.trailingState = applied.state
+    if (plan.kind === 'stop') return
+    // Spec 433 §4.4: a futures price stop loss follows a one-direction move.
+    const sl = gridTrailingStopLossAfter(this.settings, plan)
+    if (sl !== null) {
+      this.settings.slLowPrice = this.math.round(
+        sl,
+        this.symbol.priceAssetPrecision,
+      )
+    }
+    Object.assign(this.settings, applied.settings)
+    this.botFunctions.sett = applied.settings
+    this.memoryOrders.clear()
+    const prices = this.botFunctions.getPrices()
+    if (plan.kind === 'up') {
+      const added = prices[prices.length - 1]
+      if (added) this.initialGrids.push({ ...added })
+      const gap = prices[prices.length - 1]?.buy ?? plan.newTop
+      this.createGrids(gap, BotOrderSideEnum.buy)
+    } else if (plan.kind === 'downShift') {
+      // Spec 433: futures shift down; price is below the new low, so every
+      // level sits above it. Same level count and budget, no new capital.
+      const added = prices[0]
+      if (added) this.initialGrids.unshift({ ...added })
+      const gap = prices[0]?.buy ?? plan.newLow
+      this.createGrids(gap, BotOrderSideEnum.sell)
+    } else {
+      const added = prices[0]
+      if (added) this.initialGrids.unshift({ ...added })
+      const gap = prices[1]?.buy ?? +this.settings.lowPrice
+      const before = this.currentBalances
+      this.createGrids(gap, BotOrderSideEnum.buy)
+      // New capital, not profit: the baseline grows with it.
+      const grew = this.currentBalances - before
+      this.initialBalances += grew
+      this.initialBalancesUsd += grew * (this.firstUsdRate || this.usdRate)
+      this.initialBalancesByAsset = {
+        ...this.initialBalancesByAsset,
+        quote: this.initialBalancesByAsset.quote + plan.addedQuote,
+      }
     }
   }
 
@@ -1660,6 +1751,20 @@ export class Strategy implements StrategyInterface {
         this.transactions.sort((a, b) => b.index - a.index),
       ),
       noData: !firstData && !lastData,
+      ...(this.trailingState
+        ? {
+            trailing: {
+              movesUp: this.trailingState.movesUp,
+              movesDown: this.trailingState.movesDown ?? 0,
+              levelsAddedDown: this.trailingState.levelsAddedDown,
+              extraQuote: this.trailingState.extraQuote,
+              moves: this.trailingState.history,
+              stopped: this.trailingState.stopped,
+              originLow: this.trailingState.originLow,
+              originTop: this.trailingState.originTop,
+            },
+          }
+        : {}),
       ordersHistory: this.historyLines.map((o) =>
         this.fullResult
           ? o

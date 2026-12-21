@@ -1328,6 +1328,11 @@ export interface DCABotSettings extends BaseSettings {
   riskReductionValue?: string
   useReinvest?: boolean
   reinvestValue?: string
+  /**
+   * Percent of the net profit kept in base, 1-99; the rest in quote. Spot DCA
+   * with `profitCurrency` quote on a long and base on a short.
+   */
+  profitSplitBase?: string | null
   startBotPriceCondition?: IndicatorStartConditionEnum
   startBotPriceValue?: string
   stopBotPriceCondition?: IndicatorStartConditionEnum
@@ -1575,6 +1580,10 @@ export enum ExchangeEnum {
   paperKrakenSpot = 'paperKrakenSpot',
   krakenCoinm = 'krakenCoinm',
   paperKrakenCoinm = 'paperKrakenCoinm',
+  asterUsdm = 'asterUsdm',
+  paperAsterUsdm = 'paperAsterUsdm',
+  aster = 'aster',
+  paperAster = 'paperAster',
 }
 
 export type DCAGrid = {
@@ -2292,6 +2301,12 @@ export type Settings = {
   newProfit?: boolean
   strategy?: StrategyEnum
   futuresStrategy?: FuturesStrategyEnum
+  /** Spec 430: move the grid up one step when price breaks above it. */
+  trailingUp?: boolean
+  trailingUpLimit?: string | number | null
+  /** Spec 430: add buy levels below the grid, down to the limit. */
+  trailingDown?: boolean
+  trailingDownLimit?: string | number | null
 }
 
 export type GridType = 'geometric' | 'arithmetic'
@@ -2368,6 +2383,26 @@ export type GridBacktestingResult = {
   ordersHistory?: (PreparedGrid & {
     avgLine?: boolean
   })[]
+  /** Spec 430: what grid trailing did during the run. */
+  trailing?: {
+    movesUp: number
+    levelsAddedDown: number
+    extraQuote: number
+    moves: {
+      at: number
+      dir: 'up' | 'down'
+      low: number
+      top: number
+      levels: number
+    }[]
+    stopped: null | {
+      dir: 'up' | 'down'
+      reason: 'limit' | 'minOrder' | 'balance'
+      at: number
+    }
+    originLow: number
+    originTop: number
+  }
   noData?: boolean
   financial: {
     freeProfitTotal: number

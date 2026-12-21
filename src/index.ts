@@ -21,6 +21,7 @@ import type {
   IndicatorSourceSeries,
 } from './helper/indicatorSource'
 
+export * from './helper/gridTrailing'
 export {
   indicatorSourceAllowed,
   indicatorSourceKey,

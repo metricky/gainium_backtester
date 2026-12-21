@@ -5,6 +5,11 @@ import type { Symbols, GridType, Grid, Currency } from '../types'
 class BotUtils {
   public math: MathHelper
 
+  /** Quote amount of one level from the last createGridOrders (spec 430). */
+  public lastGridQuoteAmount = 0
+  /** Spec 433: the per-level base quantity of the last futures sizing. */
+  public lastGridBaseAmount = 0
+
   // `tradesBacktest` no longer changes anything here — order quantities are
   // rounded to the lot step the same way in both backtest modes. Kept so the
   // published constructor signature does not change for consumers.
@@ -296,6 +301,8 @@ class BotUtils {
       useOrderInAdvance,
       combo,
       _side,
+      _fixedQuoteAmount,
+      _fixedBaseAmount,
     }: {
       lowPrice: string | number
       topPrice: string | number
@@ -320,6 +327,10 @@ class BotUtils {
       useOrderInAdvance: boolean
       combo?: boolean
       _side: BotOrderSideEnum
+      /** Spec 430: per-level quote pinned while a grid trails. */
+      _fixedQuoteAmount?: number
+      /** Spec 433: per-level base quantity pinned while a futures grid trails. */
+      _fixedBaseAmount?: number
     },
     all = false,
     nosplice = false,
@@ -433,6 +444,10 @@ class BotUtils {
       if (quoteAmount < symbol.quoteAsset.minAmount) {
         quoteAmount = symbol.quoteAsset.minAmount * f
       }
+      if (_fixedQuoteAmount && _fixedQuoteAmount > 0) {
+        quoteAmount = _fixedQuoteAmount
+      }
+      this.lastGridQuoteAmount = quoteAmount
     }
     if (profitCurrency === 'quote') {
       if (orderFixedIn === 'base') {
@@ -452,6 +467,10 @@ class BotUtils {
             true,
           )
         }
+        if (_fixedBaseAmount && _fixedBaseAmount > 0) {
+          baseAmount = _fixedBaseAmount
+        }
+        this.lastGridBaseAmount = baseAmount
       }
     }
     if (coinm) {

@@ -1,3 +1,4 @@
+import { activeProfitSplit, profitSplitKeep } from '../../helper/profitSplit'
 import { startDcaLevelAnchors } from './ti/levels'
 import { groupStandsAlone } from './ti/groupLogic'
 import { v4 } from 'uuid'
@@ -20,6 +21,7 @@ import {
   closedOutcomesNewestFirst,
   hasConsecutiveStreak,
 } from '../../helper/consecutiveStreak'
+import { isWinningDeal } from '../../helper/dealOutcome'
 import DCABotFunctions from '../../helper/dcaBotFunctions'
 import ComboBotFunctions from '../../helper/comboBotFunctions'
 import {
@@ -62,7 +64,12 @@ import {
 import { friendlyTime } from '../../helper/timeFunctions'
 import { dealStatsOf } from '../../helper/dealStats'
 import { MathHelper } from '../../helper/math'
-import findUSDRate from '../../helper/price'
+import findUSDRate, {
+  findUSDRateBy,
+  memoPriceLookup,
+  priceLookupWith,
+  type PriceLookup,
+} from '../../helper/price'
 import type { Indicator } from './ti/index'
 import type {
   IndicatorSourceBars,
@@ -247,6 +254,8 @@ export interface StrategyInterface {
   ): Promise<void>
   preTest(): Promise<void>
   startWorkingShift(start: number): void
+  /** spec 022: runs for every strategy of a bar before any processBar */
+  beforeBar?(bar: FullBar, interval?: ExchangeIntervals): void
   processBar(
     checkPortfolio: boolean,
     bar: FullBar,
@@ -272,6 +281,7 @@ export interface StrategyInterface {
     checkPortfolio: boolean,
     b: FullBar,
     cbClose?: (price: number) => void,
+    notInBar?: ReadonlySet<string>,
   ): void
   checkInRange(symbol: string, price: number, time: number): boolean
   returnResult(
@@ -307,6 +317,28 @@ const fundsWarning =
   'The bot used more funds than allocated, this might not be accurate in live trading. Please check your settings.'
 
 const maxDealsPerResult = 50 * 1000
+
+const otherPricesCache = new WeakMap<Prices, Map<string, PriceLookup>>()
+
+/**
+ * The price list without `symbol`, as a memoized lookup. `getUsdRate` runs on
+ * every lowest-interval bar (spec 019 values the portfolio there), and a fresh
+ * scan of the whole list each time made 1m backtests scale with its length.
+ * Cached per list, so the cache never outlives it.
+ */
+const otherPricesOf = (prices: Prices, symbol: string): PriceLookup => {
+  let bySymbol = otherPricesCache.get(prices)
+  if (!bySymbol) {
+    bySymbol = new Map()
+    otherPricesCache.set(prices, bySymbol)
+  }
+  let lookup = bySymbol.get(symbol)
+  if (!lookup) {
+    lookup = memoPriceLookup(prices.filter((p) => p.symbol !== symbol))
+    bySymbol.set(symbol, lookup)
+  }
+  return lookup
+}
 
 export abstract class Strategy implements StrategyInterface {
   // Context-based static properties using getters/setters
@@ -430,6 +462,21 @@ export abstract class Strategy implements StrategyInterface {
     StrategyContextManager.getActiveContext().seriesWin = value
   }
 
+  static get equityBarKey(): string {
+    return StrategyContextManager.getActiveContext().equityBarKey
+  }
+  static set equityBarKey(value: string) {
+    StrategyContextManager.getActiveContext().equityBarKey = value
+  }
+
+  static get equityTrack() {
+    return StrategyContextManager.getActiveContext().equityTrack
+  }
+
+  static get equitySink() {
+    return StrategyContextManager.getActiveContext().equitySink
+  }
+
   static get seriesLossE() {
     return StrategyContextManager.getActiveContext().seriesLossE
   }
@@ -484,6 +531,13 @@ export abstract class Strategy implements StrategyInterface {
   }
   static set totalProfit(value: number) {
     StrategyContextManager.getActiveContext().totalProfit = value
+  }
+
+  static get totalProfitOther(): number {
+    return StrategyContextManager.getActiveContext().totalProfitOther
+  }
+  static set totalProfitOther(value: number) {
+    StrategyContextManager.getActiveContext().totalProfitOther = value
   }
 
   static get totalProfitPerSymbol(): Map<string, number> {
@@ -766,6 +820,13 @@ export abstract class Strategy implements StrategyInterface {
   }
   static set preventOpen(value: boolean) {
     StrategyContextManager.getActiveContext().preventOpen = value
+  }
+
+  static get stopPendingSymbol(): string | undefined {
+    return StrategyContextManager.getActiveContext().stopPendingSymbol
+  }
+  static set stopPendingSymbol(value: string | undefined) {
+    StrategyContextManager.getActiveContext().stopPendingSymbol = value
   }
 
   static get status(): 'open' | 'closed' | 'monitoring' {
@@ -2530,7 +2591,11 @@ export abstract class Strategy implements StrategyInterface {
       const u = this.getUsage(d).current
       held += this.long ? u.quote : u.base
     }
-    return row.amount + (profitInAsset ? Strategy.totalProfit : 0) - held
+    return (
+      row.amount +
+      (profitInAsset ? Strategy.totalProfit - Strategy.totalProfitOther : 0) -
+      held
+    )
   }
 
   /** budget cap: what an order takes from the budget */
@@ -2557,12 +2622,14 @@ export abstract class Strategy implements StrategyInterface {
         : symbol.baseAsset.name
     const balanceAsset = (this.balances ?? []).find((b) => b.asset === asset)
     const balanceItem = +(balanceAsset?.free ?? '0')
-    const fullBalance = balanceItem + Strategy.totalProfit
+    // profit taken in the pair's other currency does not fund new deals
+    const ownProfit = Strategy.totalProfit - Strategy.totalProfitOther
+    const fullBalance = balanceItem + ownProfit
     const free = this.futures
       ? fullBalance
       : this.long
-        ? balanceItem + Strategy.totalProfit * (this.profitBase ? 0 : 1)
-        : balanceItem + Strategy.totalProfit * (this.profitBase ? 1 : 0)
+        ? balanceItem + ownProfit * (this.profitBase ? 0 : 1)
+        : balanceItem + ownProfit * (this.profitBase ? 1 : 0)
     const balance = {
       asset,
       free: `${free}`,
@@ -2669,7 +2736,12 @@ export abstract class Strategy implements StrategyInterface {
       return null
     } */
 
-    const profit = Strategy.totalProfit
+    // only the share in the traded currency is reinvested; a loss is whole
+    const total = Strategy.totalProfit
+    const profit =
+      total > 0
+        ? Math.max(0, Math.min(total, total - Strategy.totalProfitOther))
+        : total
 
     if (
       (profit > 0 && !this.settings.useReinvest) ||
@@ -2789,7 +2861,11 @@ export abstract class Strategy implements StrategyInterface {
     if (!onlyReturn) {
       this.checkStartStopPrice(price, high, low)
     }
-    if (!onlyReturn && Strategy.preventOpen) {
+    // spec 022: the stop-bot signal for this bar stops the pair at its open
+    if (
+      !onlyReturn &&
+      (Strategy.preventOpen || Strategy.stopPendingSymbol === s)
+    ) {
       return cbIfNotOpened && cbIfNotOpened()
     }
     if (!this.checkCloseAfterX()) {
@@ -3508,19 +3584,19 @@ export abstract class Strategy implements StrategyInterface {
     if (!s) {
       return 1
     }
-    const others = this.prices.filter((p) => p.symbol !== symbol)
+    const others = otherPricesOf(this.prices, symbol)
     const base = type === 'base' || (type === undefined && this.profitBase)
     // findUSDRate tries BASE/USDT before BASE/<quote>, so off a USDT quote it
     // would take the live BASE/USDT price over this pair's own price at the
     // bar. The quote's rate is read without this pair: with it, a quote that
     // has no USDT pair is crossed through it back to the live BASE/USDT price.
     if (base && s.quoteAsset.name !== 'USDT') {
-      return price * findUSDRate(s.quoteAsset.name, others)
+      return price * findUSDRateBy(s.quoteAsset.name, others)
     }
-    return findUSDRate(base ? s.baseAsset.name : s.quoteAsset.name, [
-      { symbol, price },
-      ...others,
-    ])
+    return findUSDRateBy(
+      base ? s.baseAsset.name : s.quoteAsset.name,
+      priceLookupWith({ symbol, price }, others),
+    )
   }
 
   private updateDealVolume(deal: Deal /* , bar: FullBar */) {
@@ -5483,6 +5559,10 @@ export abstract class Strategy implements StrategyInterface {
       if (!comboProfitBase) {
         slOrder.price = fillPrice
       }
+      if (this.profitSplit) {
+        // sized at the price it closes at, as the live engine does
+        slOrder.qty = this.splitCloseQty(d, slOrder.price)
+      }
       this.updatePositionWithOrder(slOrder, b.symbol)
       if (stopLoss) {
         this.stopLossCloses.add(slOrder)
@@ -5583,9 +5663,23 @@ export abstract class Strategy implements StrategyInterface {
     this.closeAllDeals(b, true, false, true)
   }
 
-  closeAllDeals(b: FullBar, sl = false, ignoreTp = false, stop = false) {
+  /**
+   * Closes the pair's open deals at `b.open`. `enteredAfterOpen` (spec 021):
+   * deals that entered later in bar `b` than its open (an ASAP/timer base
+   * order fills at the bar close); they are left open, a close at `b.open`
+   * would exit them at a price from before their entry.
+   */
+  closeAllDeals(
+    b: FullBar,
+    sl = false,
+    ignoreTp = false,
+    stop = false,
+    enteredAfterOpen?: ReadonlySet<string>,
+  ) {
     const allDeals = Strategy.getDeals('open', b.symbol).filter(
-      (d) => (!stop && this.checkMinTp(b.open, d, sl ? 'sl' : 'tp')) || stop,
+      (d) =>
+        !enteredAfterOpen?.has(d.id) &&
+        ((!stop && this.checkMinTp(b.open, d, sl ? 'sl' : 'tp')) || stop),
     )
     const approveDealClose = Strategy.hooks?.approveDealClose
     for (const d of allDeals) {
@@ -5706,7 +5800,21 @@ export abstract class Strategy implements StrategyInterface {
     let balance = Strategy.balanceForProfit
     const initialBalance = Strategy.initialBalance
     if (profit) {
-      Strategy.balance.set(key, (Strategy.balance.get(key) ?? 0) + profit.total)
+      const other = this.profitInOther(d, profit.total)
+      Strategy.balance.set(
+        key,
+        (Strategy.balance.get(key) ?? 0) + profit.total - other.value,
+      )
+      if (other.value !== 0) {
+        const otherKey = this.profitBase
+          ? d.symbol.quoteAsset.name
+          : d.symbol.baseAsset.name
+        Strategy.balance.set(
+          otherKey,
+          (Strategy.balance.get(otherKey) ?? 0) + other.amount,
+        )
+        Strategy.totalProfitOther += other.value
+      }
       Strategy.balanceForProfit += profit.total
       balance = Strategy.balanceForProfit
       Strategy.balanceUsd += profit.totalUsd
@@ -6100,6 +6208,19 @@ export abstract class Strategy implements StrategyInterface {
       return
     }
     Strategy.portfolioTimes.add(key)
+    const { value, shared } = this.portfolioValue(_price, symbol)
+    return this.replacePortfolioValue(time, value, shared)
+  }
+
+  /**
+   * The pair's bar-close equity in USD (wallet + open deals' unrealized PnL)
+   * and the part of it shared with the other pairs (the common wallet asset),
+   * which a second pair at the same time must not count again.
+   */
+  private portfolioValue(
+    _price: number,
+    symbol: string,
+  ): { value: number; shared: number } {
     const openDeal = Strategy.getDeals('open', symbol)
     const fullSymbol = this.symbols.get(symbol)
     const baseBalance =
@@ -6120,7 +6241,7 @@ export abstract class Strategy implements StrategyInterface {
         ? quoteUsd
         : baseUsd
     if (!openDeal.length) {
-      return this.replacePortfolioValue(time, balanceUsd, shared)
+      return { value: balanceUsd, shared }
     }
     // futures too: the per-symbol position's entry is a blend that drifts from
     // the open deals' own entries as other deals close, and it must not be
@@ -6183,63 +6304,80 @@ export abstract class Strategy implements StrategyInterface {
                 ((qty * tpPrice - quote) / tpPrice) * (this.long ? 1 : -1)
               : qty * tpPrice -
                 quote +
-                (qty - base) * tpPrice * (this.long ? 1 : -1)) *
-            (this.long ? 1 : -1)) -
+                (this.profitSplit ? base - qty : qty - base) *
+                  tpPrice *
+                  (this.long ? 1 : -1)) * (this.long ? 1 : -1)) -
         commission
       value += unPnl * rate
     }
     if (isNaN(value)) {
       value = 0
     }
-    return this.replacePortfolioValue(
-      time,
-      this.math.round(value + balanceUsd),
-      shared,
-    )
+    return { value: this.math.round(value + balanceUsd), shared }
   }
 
-  private checkEquityDrawdown() {
-    const array = Array.from(Strategy.portfolio, (v) => ({ x: v[0], y: v[1] }))
-    const last = array[Strategy.portfolio.size - 1]
-    const secondToLast = array[Strategy.portfolio.size - 2]
-    if (!last) {
+  /**
+   * spec 019 — adds the pair's bar-close equity to the equity of its bar's
+   * open time, valued exactly as the chart point (`checkPortfolio`) is, on
+   * every lowest-interval bar. A new open time folds the previous one, whose
+   * pairs are then all summed, into the max equity drawdown.
+   */
+  private trackEquity(time: number, price: number, symbol: string) {
+    const track = Strategy.equityTrack
+    if (track.time !== time) {
+      this.foldEquityDrawdown()
+      track.time = time
+      track.value = 0
+      track.symbols.clear()
+    }
+    if (track.symbols.has(symbol)) {
       return
     }
-    if (!secondToLast) {
-      return (Strategy.seriesLossE = {
-        valueUsd: 0,
-        minUsd: last.y,
-        maxUsd: last.y,
-        perc: 0,
-      })
-    }
-    if (last.y === secondToLast.y) {
+    const { value, shared } = this.portfolioValue(price, symbol)
+    // the same sum as replacePortfolioValue: the first pair brings the wallet
+    track.value = track.symbols.size ? track.value + value - shared : value
+    track.symbols.add(symbol)
+  }
+
+  /** folds the pending open time's equity into `seriesLossE` (peak → trough) */
+  private foldEquityDrawdown() {
+    const track = Strategy.equityTrack
+    if (!track.symbols.size) {
       return
     }
-    if (last.y > Strategy.seriesLossE.maxUsd) {
-      return (Strategy.seriesLossE = {
+    const y = track.value
+    track.symbols.clear()
+    Strategy.equitySink?.(track.time, y)
+    if (!track.started) {
+      track.started = true
+      Strategy.seriesLossE = { valueUsd: 0, minUsd: y, maxUsd: y, perc: 0 }
+      return
+    }
+    if (y > Strategy.seriesLossE.maxUsd) {
+      Strategy.seriesLossE = { ...Strategy.seriesLossE, minUsd: y, maxUsd: y }
+      return
+    }
+    const tempValue = Strategy.seriesLossE.maxUsd - y
+    if (tempValue > Strategy.seriesLossE.valueUsd) {
+      Strategy.seriesLossE = {
         ...Strategy.seriesLossE,
-        minUsd: last.y,
-        maxUsd: last.y,
-      })
-    }
-    if (last.y < Strategy.seriesLossE.maxUsd) {
-      const tempValue = Strategy.seriesLossE.maxUsd - last.y
-      if (tempValue > Strategy.seriesLossE.valueUsd) {
-        Strategy.seriesLossE = {
-          ...Strategy.seriesLossE,
-          valueUsd: tempValue,
-          minUsd: last.y,
-          perc: tempValue / Strategy.seriesLossE.maxUsd,
-        }
+        valueUsd: tempValue,
+        minUsd: y,
+        perc: tempValue / Strategy.seriesLossE.maxUsd,
       }
     }
   }
 
+  /**
+   * `notInBar` (spec 023): ids of deals that entered at `b`'s close in this
+   * bar. Every price of `b` traded before their entry, so they are left out
+   * of the TP/SL/DCA walk of `b` and first checked on the next bar.
+   */
   public async checkDeals(
     checkPortfolio: boolean,
     b: FullBar,
     cbClose?: (price: number) => void,
+    notInBar?: ReadonlySet<string>,
   ) {
     if (this._stop) {
       return
@@ -6285,9 +6423,16 @@ export abstract class Strategy implements StrategyInterface {
     }
     if (checkPortfolio) {
       this.checkPortfolio(b.time, b.close, b.symbol)
-      this.checkEquityDrawdown()
+    }
+    // spec 019: the drawdown sees every lowest-interval bar, the chart ~100
+    if (Strategy.equityBarKey === key) {
+      Strategy.equityBarKey = ''
+      this.trackEquity(b.time, b.close, b.symbol)
     }
     for (let d of Strategy.getDeals('open', b.symbol)) {
+      if (notInBar?.has(d.id)) {
+        continue
+      }
       d = cloneDealForProcessing(d)
       let tpOrder: FullGrid | undefined
       tpOrder = this.checkCloseTimer(d, b)
@@ -6549,6 +6694,73 @@ export abstract class Strategy implements StrategyInterface {
     return d
   }
 
+  /** Percent of each deal's net profit kept in base, or undefined. */
+  private get profitSplit(): number | undefined {
+    if (!this.settings.profitSplitBase || Strategy.combo) {
+      return
+    }
+    return activeProfitSplit({ ...this.settings, futures: this.futures })
+  }
+
+  /** Coins that close the deal at `price`, with its base share of the profit. */
+  private splitCloseQty(deal: Deal, price: number): number {
+    const symbol = this.symbols.get(deal.symbol.pair)
+    const entries = deal.filledOrders.filter(
+      (o) =>
+        o.type && [DCAOrderTypeEnum.dca, DCAOrderTypeEnum.bo].includes(o.type),
+    )
+    const closes = deal.filledOrders.filter(
+      (o) =>
+        o.type && [DCAOrderTypeEnum.tp, DCAOrderTypeEnum.sl].includes(o.type),
+    )
+    const entryQty = entries.reduce((acc, o) => acc + o.qty, 0)
+    const full = entryQty - closes.reduce((acc, o) => acc + o.qty, 0)
+    if (!symbol || !this.profitSplit || !(entryQty > 0)) {
+      return full
+    }
+    const keep = profitSplitKeep({
+      long: this.long,
+      share: this.profitSplit,
+      entryQty,
+      avgPrice: entries.reduce((acc, o) => acc + o.qty * o.price, 0) / entryQty,
+      closes,
+      price,
+      fee: this.userFee,
+      step: +symbol.baseAsset.step,
+    })
+    return keep > 0
+      ? this.math.round(this.long ? full - keep : full + keep, 12)
+      : full
+  }
+
+  /**
+   * The part of a closed deal's profit taken in the pair's other currency:
+   * `amount` in that currency, `value` in the profit currency.
+   */
+  private profitInOther(deal: Deal, total: number) {
+    const none = { amount: 0, value: 0 }
+    const price = deal.closePrice ?? deal.lastPrice
+    if (!this.profitSplit || !(total > 0) || !(price > 0)) {
+      return none
+    }
+    const coins = deal.filledOrders.reduce((acc, o) => {
+      if (!o.type) return acc
+      if ([DCAOrderTypeEnum.dca, DCAOrderTypeEnum.bo].includes(o.type)) {
+        return acc + o.qty
+      }
+      return [DCAOrderTypeEnum.tp, DCAOrderTypeEnum.sl].includes(o.type)
+        ? acc - o.qty
+        : acc
+    }, 0)
+    if (this.long) {
+      return coins > 0
+        ? { amount: coins, value: Math.min(total, coins * price) }
+        : none
+    }
+    const value = Math.max(0, total + Math.min(0, coins))
+    return { amount: value * price, value }
+  }
+
   private getTP(
     deal: Deal,
     _price?: number,
@@ -6664,7 +6876,15 @@ export abstract class Strategy implements StrategyInterface {
     if (qty < 0 && Strategy.combo) {
       return [{ ...tpOrder, qty: 0 }]
     }
-    if (this.profitBase) {
+    if (this.profitSplit) {
+      const target =
+        !sl && !aggregate && useMultiTp && multiTp?.length === 1
+          ? avgPrice *
+            (1 + (this.long ? 1 : -1) * (+multiTp[0].target / 100)) *
+            priceDisplacement
+          : undefined
+      tpOrder.qty = this.splitCloseQty(deal, target ?? tpOrder.price)
+    } else if (this.profitBase) {
       const newQty = this.math.round(
         (origQty * deal.avgPrice) / tpOrder.price,
         precision,
@@ -6956,7 +7176,9 @@ export abstract class Strategy implements StrategyInterface {
     const pureProfit =
       (this.profitBase
         ? base - qty + (quoteTp - quote) / price
-        : quoteTp - quote + (qty - base) * price) *
+        : quoteTp -
+          quote +
+          (this.profitSplit ? base - qty : qty - base) * price) *
         (this.long ? 1 : -1) -
       (d.liquidationPrice ? 0 : commission)
     if (pureProfit !== 0 && Strategy.combo) {
@@ -7443,6 +7665,8 @@ export abstract class Strategy implements StrategyInterface {
     loadingTime: number,
     processingTime: number,
   ): DCABacktestingResult {
+    // spec 019: the last open time of the test counts toward the drawdown
+    this.foldEquityDrawdown()
     this.gridsOnPrice = new Map()
     this.pricesCache = new Map()
     const startResultProcessing = new Date().getTime()
@@ -7545,10 +7769,10 @@ export abstract class Strategy implements StrategyInterface {
     const openedDeals = allDeals.filter((d) => d.status === 'open')
     const workingDays = this.math.round(workingTime / (24 * 60 * 60 * 1000), 4)
     const profitDeals = allDeals.filter(
-      (d) => d.profit.perc > 0 && d.status === 'closed',
+      (d) => isWinningDeal(d) && d.status === 'closed',
     )
     const lossDeals = allDeals.filter(
-      (d) => d.profit.perc <= 0 && d.status === 'closed',
+      (d) => !isWinningDeal(d) && d.status === 'closed',
     )
     const profitDuration = profitDeals.reduce(
       (acc, d) => (acc += d.duration),
@@ -7903,10 +8127,10 @@ export abstract class Strategy implements StrategyInterface {
               this.getRate() *
               Math.max(1, +(this.settings.maxDealsPerPair ?? '1'))
         const profitDealsStats = deals.filter(
-          (d) => d.profit.total > 0 && d.status === 'closed',
+          (d) => isWinningDeal(d) && d.status === 'closed',
         )
         const lossDealsStats = deals.filter(
-          (d) => d.profit.total <= 0 && d.status === 'closed',
+          (d) => !isWinningDeal(d) && d.status === 'closed',
         )
         const closedDealsStats = deals.filter(
           (d) => d.status === 'closed',
@@ -8021,8 +8245,8 @@ export abstract class Strategy implements StrategyInterface {
           drawdown,
           runup,
           deals: {
-            profit: monthlyDeals.filter((d) => d.profit.totalUsd > 0).length,
-            loss: monthlyDeals.filter((d) => d.profit.totalUsd <= 0).length,
+            profit: monthlyDeals.filter(isWinningDeal).length,
+            loss: monthlyDeals.filter((d) => !isWinningDeal(d)).length,
           },
         })
       }
@@ -8065,8 +8289,8 @@ export abstract class Strategy implements StrategyInterface {
           drawdown,
           runup,
           deals: {
-            profit: yearlyDeals.filter((d) => d.profit.totalUsd > 0).length,
-            loss: yearlyDeals.filter((d) => d.profit.totalUsd <= 0).length,
+            profit: yearlyDeals.filter(isWinningDeal).length,
+            loss: yearlyDeals.filter((d) => !isWinningDeal(d)).length,
           },
         })
       }

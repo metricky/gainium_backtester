@@ -28,6 +28,27 @@ class ASAPStrategy extends Strategy implements StrategyInterface {
     void 0
   }
 
+  /**
+   * Spec 024: ids of the pair's open deals that are not in `before`, i.e. the
+   * deals this call just opened at the bar's close. Every price of the bar
+   * traded before their entry, so they are passed to `checkDeals` as
+   * `notInBar` (spec 023) and first checked on the next bar.
+   */
+  private openedSince(
+    before: ReadonlySet<string>,
+    symbol: string,
+  ): ReadonlySet<string> {
+    return new Set(
+      Strategy.getDeals('open', symbol)
+        .map((d) => d.id)
+        .filter((id) => !before.has(id)),
+    )
+  }
+
+  private openIds(symbol: string): ReadonlySet<string> {
+    return new Set(Strategy.getDeals('open', symbol).map((d) => d.id))
+  }
+
   public processTrade(trade: TradeResponse): void {
     const allDeals = Strategy.getDealsCount()
     const allDealsClosed = Strategy.getDealsCount('closed')
@@ -108,6 +129,7 @@ class ASAPStrategy extends Strategy implements StrategyInterface {
     const dealsPerSymbols = Strategy.getDealsCount(undefined, bar.symbol)
     const dealsPerSymbolsOpen = Strategy.getDealsCount('open', bar.symbol)
     let newShift = false
+    const openBefore = this.openIds(bar.symbol)
     if (dealsPerSymbols === 0) {
       if ((Strategy.start && bar.time >= Strategy.start) || !Strategy.start) {
         newShift = Strategy.workingShift.length === 0
@@ -120,9 +142,14 @@ class ASAPStrategy extends Strategy implements StrategyInterface {
       this.openDeal(bar.close, bar.time, bar.high, bar.low, bar.symbol)
     }
     if (dealsPerSymbolsOpen || newShift) {
-      await this.checkDeals(checkPortfolio, bar, (price: number) => {
-        this.openDeal(price, bar.time, bar.high, bar.low, bar.symbol)
-      })
+      await this.checkDeals(
+        checkPortfolio,
+        bar,
+        (price: number) => {
+          this.openDeal(price, bar.time, bar.high, bar.low, bar.symbol)
+        },
+        this.openedSince(openBefore, bar.symbol),
+      )
     }
     if (dealsPerSymbolsOpen && Strategy.getDealsCount('open', bar.symbol) > 0) {
       this.openDeal(bar.close, bar.time, bar.high, bar.low, bar.symbol)
@@ -183,6 +210,7 @@ class ASAPStrategy extends Strategy implements StrategyInterface {
     const dealsPerSymbolsOpen = Strategy.getDealsCount('open', bar.symbol)
 
     let newShift = false
+    const openBefore = this.openIds(bar.symbol)
     if (dealsPerSymbols === 0) {
       if ((Strategy.start && bar.time >= Strategy.start) || !Strategy.start) {
         newShift = Strategy.workingShift.length === 0
@@ -206,12 +234,17 @@ class ASAPStrategy extends Strategy implements StrategyInterface {
       }
     }
     if (dealsPerSymbolsOpen || newShift) {
-      await this.checkDeals(checkPortfolio, bar, (price: number) => {
-        this.openDeal(price, bar.time, bar.high, bar.low, bar.symbol)
-        if (Strategy.combo) {
-          this.checkDeals(false, bar)
-        }
-      })
+      await this.checkDeals(
+        checkPortfolio,
+        bar,
+        (price: number) => {
+          this.openDeal(price, bar.time, bar.high, bar.low, bar.symbol)
+          if (Strategy.combo) {
+            this.checkDeals(false, bar)
+          }
+        },
+        this.openedSince(openBefore, bar.symbol),
+      )
     }
     if (newShift) {
       this.checkPortfolio(bar.time, bar.close, bar.symbol)

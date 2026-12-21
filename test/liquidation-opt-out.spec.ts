@@ -294,6 +294,12 @@ describe('Combo futures stop loss below the opening notional minimum', () => {
         const closeOrder = deal.filledOrders[deal.filledOrders.length - 1]
         expect(closeOrder.type).to.equal(DCAOrderTypeEnum.tp)
         expect(closeOrder.side).to.equal(BotOrderSideEnum.sell)
+        if (
+          typeof entryOrder.qty !== 'number' ||
+          typeof closeOrder.qty !== 'number'
+        ) {
+          throw new Error('Expected quantities on both the entry and closing fill')
+        }
         expect(closeOrder.qty).to.be.closeTo(entryOrder.qty, 1e-10)
         expect(closeOrder.qty).to.be.greaterThan(0)
         expect(closeOrder.qty * closeOrder.price).to.be.lessThan(minNotional)
