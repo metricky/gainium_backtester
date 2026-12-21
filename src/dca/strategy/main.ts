@@ -5451,16 +5451,7 @@ export abstract class Strategy implements StrategyInterface {
       }
     }
     if (close) {
-      slOrder =
-        lock && slOrder
-          ? slOrder
-          : this.getTP(
-              d,
-              Strategy.combo && this.profitBase ? b.close : undefined,
-              false,
-              true,
-            )[0]
-      slOrder.price = lock
+      const orderPrice = lock
         ? closePrice
         : closePrice *
           (Strategy.combo || (d.trailingLevel && d.trailingMode)
@@ -5470,17 +5461,27 @@ export abstract class Strategy implements StrategyInterface {
               : 1 - this.userFee * 2)
       const min = Math.min(b.low, b.close, b.open)
       const max = Math.max(b.high, b.close, b.open)
-      slOrder.price = lock
+      const fillPrice = lock
         ? closePrice
-        : slOrder.price >= min && slOrder.price <= max
-          ? slOrder.price
-          : slOrder.price >= max
+        : orderPrice >= min && orderPrice <= max
+          ? orderPrice
+          : orderPrice >= max
             ? max
-            : slOrder.price <= min
-              ? min
-              : min
-      if (Strategy.combo && this.profitBase) {
-        slOrder = this.getTP(d, slOrder.price, false, true)[0]
+            : min
+      // Combo targets are P&L percentages, not price changes. Validate the
+      // closing order's notional at its fill price, including leveraged losses.
+      const comboProfitBase = Strategy.combo && this.profitBase
+      slOrder =
+        lock && slOrder && !comboProfitBase
+          ? slOrder
+          : this.getTP(
+              d,
+              Strategy.combo ? fillPrice : undefined,
+              false,
+              true,
+            )[0]
+      if (!comboProfitBase) {
+        slOrder.price = fillPrice
       }
       this.updatePositionWithOrder(slOrder, b.symbol)
       if (stopLoss) {

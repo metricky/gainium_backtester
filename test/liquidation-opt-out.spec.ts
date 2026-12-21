@@ -3,7 +3,10 @@ import { expect } from 'chai'
 import { Strategy } from '../src/dca/strategy/main'
 import { StrategyContextManager } from '../src/dca/strategy/context'
 import {
+  BotMarginTypeEnum,
+  BotOrderSideEnum,
   CloseConditionEnum,
+  DCAOrderTypeEnum,
   ExchangeEnum,
   ExchangeIntervals,
   OrderSizeTypeEnum,
@@ -12,7 +15,13 @@ import {
   StrategyEnum,
 } from '../src/types'
 import type { DCABotSettings } from '../src/types'
-import { normalise, one, run, wave } from './helpers/singlePositionHarness'
+import {
+  normalise,
+  one,
+  path,
+  run,
+  wave,
+} from './helpers/singlePositionHarness'
 
 class TestStrategy extends Strategy {
   async test() {}
@@ -180,4 +189,58 @@ describe('local DCA/Combo liquidation opt-out with native TTP', () => {
       normalise(JSON.parse(JSON.stringify(plain.deals))),
     )
   })
+})
+
+// A stop beyond the isolated liquidation threshold remains executable with
+// LiqOff=1. The order must close the position and book the actual loss.
+describe('leveraged Combo stop loss with liquidation disabled', () => {
+  for (const strategy of [StrategyEnum.long, StrategyEnum.short]) {
+    const long = strategy === StrategyEnum.long
+    const closes = long
+      ? [100, 100, 95, 90, 85, 80, 75, 70, 65, 60, 55, 50, 45, 40, 35, 30]
+      : [
+          100, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150, 155, 160,
+          165, 170,
+        ]
+    for (const slPerc of [-99, -99.9, -100, -150, -200]) {
+      for (const userFee of [0, 0.001]) {
+        it(`${strategy} closes at ${slPerc}% with fee ${userFee}`, async () => {
+          const result = await run({
+            name: 'combo-stop-loss',
+            symbols: [one],
+            bars: path(one.pair, closes),
+            combo: true,
+            userFee,
+            settings: {
+              name: 'Combo | LiqOff=1',
+              strategy,
+              futures: true,
+              coinm: false,
+              leverage: 5,
+              marginType: BotMarginTypeEnum.cross,
+              useTp: false,
+              useSl: true,
+              slPerc: String(slPerc),
+              useDca: true,
+              baseStep: '20',
+              baseGridLevels: '20',
+              gridLevel: '5',
+            },
+          })
+          const deal = result.deals[0]
+          expect(deal.status).to.equal('closed')
+          expect(deal.liquidationPrice).to.be.undefined
+          expect(deal.closePrice).to.be.greaterThan(0)
+          const closeOrder = deal.filledOrders[deal.filledOrders.length - 1]
+          expect(closeOrder.type).to.equal(DCAOrderTypeEnum.tp)
+          expect(closeOrder.side).to.equal(
+            long ? BotOrderSideEnum.sell : BotOrderSideEnum.buy,
+          )
+          expect(closeOrder.qty).to.be.greaterThan(0)
+          expect(deal.profit.perc).to.be.closeTo(slPerc, 0.1)
+          expect(deal.profit.totalUsd).to.be.lessThan(0)
+        })
+      }
+    }
+  }
 })
