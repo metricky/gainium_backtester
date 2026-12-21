@@ -6,6 +6,7 @@ import {
   BotMarginTypeEnum,
   BotOrderSideEnum,
   CloseConditionEnum,
+  ComboTpBase,
   DCAOrderTypeEnum,
   ExchangeEnum,
   ExchangeIntervals,
@@ -241,6 +242,64 @@ describe('leveraged Combo stop loss with liquidation disabled', () => {
           expect(deal.profit.totalUsd).to.be.lessThan(0)
         })
       }
+    }
+  }
+})
+
+// A reduce-only futures exit can be smaller than the opening notional minimum.
+describe('Combo futures stop loss below the opening notional minimum', () => {
+  for (const exchange of [
+    ExchangeEnum.binanceUsdm,
+    ExchangeEnum.paperBinanceUsdm,
+    ExchangeEnum.bybitUsdm,
+    ExchangeEnum.paperBybitUsdm,
+  ]) {
+    for (const slPerc of [-99, -100, -160]) {
+      it(`${exchange} closes the entire small long position at ${slPerc}%`, async () => {
+        const minNotional = 5
+        const symbol = {
+          ...one,
+          exchange,
+          quoteAsset: { ...one.quoteAsset, minAmount: minNotional },
+        }
+        const result = await run({
+          name: 'small-combo-stop-loss',
+          symbols: [symbol],
+          bars: path(symbol.pair, [100, 100, 99, 98, 97, 96, 95, 94]),
+          combo: true,
+          userFee: 0,
+          settings: {
+            name: 'Combo | LiqOff=1',
+            strategy: StrategyEnum.long,
+            futures: true,
+            coinm: false,
+            leverage: 50,
+            marginType: BotMarginTypeEnum.cross,
+            useTp: false,
+            useSl: true,
+            slPerc: String(slPerc),
+            useDca: false,
+            baseOrderSize: '5',
+            orderSize: '5',
+            baseStep: '1',
+            baseGridLevels: '1',
+            gridLevel: '1',
+            comboTpBase: ComboTpBase.filled,
+          },
+        })
+        const deal = result.deals[0]
+        expect(deal.status).to.equal('closed')
+        expect(deal.liquidationPrice).to.be.undefined
+        const entryOrder = deal.filledOrders[0]
+        const closeOrder = deal.filledOrders[deal.filledOrders.length - 1]
+        expect(closeOrder.type).to.equal(DCAOrderTypeEnum.tp)
+        expect(closeOrder.side).to.equal(BotOrderSideEnum.sell)
+        expect(closeOrder.qty).to.be.closeTo(entryOrder.qty, 1e-10)
+        expect(closeOrder.qty).to.be.greaterThan(0)
+        expect(closeOrder.qty * closeOrder.price).to.be.lessThan(minNotional)
+        expect(deal.profit.perc).to.be.closeTo(slPerc, 0.1)
+        expect(deal.profit.totalUsd).to.be.lessThan(0)
+      })
     }
   }
 })

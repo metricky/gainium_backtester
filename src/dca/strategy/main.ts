@@ -26,6 +26,7 @@ import {
   DCAOrderTypeEnum,
   StrategyEnum,
   BotOrderSideEnum,
+  ExchangeEnum,
   ExchangeIntervals,
   CooldownUnits,
   TrailingModeEnum,
@@ -95,7 +96,6 @@ import type {
   SymbolStats,
   PeriodicStats,
   PreparedDeal,
-  ExchangeEnum,
   MAResult,
   DynamicArPrices,
   Sizes,
@@ -6678,9 +6678,21 @@ export abstract class Strategy implements StrategyInterface {
             ? Math.min(tpOrder.qty, newQty)
             : Math.max(tpOrder.qty, newQty)
     }
+    // Binance and Bybit linear futures allow reduce-only closes below the
+    // opening notional minimum, including their paper counterparts.
     if (
       tpOrder.price * tpOrder.qty < symbol.quoteAsset.minAmount &&
-      Strategy.combo
+      Strategy.combo &&
+      !(
+        this.futures &&
+        !this.coinm &&
+        [
+          ExchangeEnum.binanceUsdm,
+          ExchangeEnum.paperBinanceUsdm,
+          ExchangeEnum.bybitUsdm,
+          ExchangeEnum.paperBybitUsdm,
+        ].includes(symbol.exchange)
+      )
     ) {
       return [{ ...tpOrder, qty: 0 }]
     }
